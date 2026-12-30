@@ -1,0 +1,25 @@
+{
+  "name": "pixel-media-library",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@10.30.3",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "db:generate": "pnpm --filter @pixel-media-library/db generate",
+    "db:migrate": "pnpm --filter @pixel-media-library/db migrate",
+    "db:smoke": "pnpm --filter @pixel-media-library/db smoke",
+    "index:scan": "pnpm --filter @pixel-media-library/indexer scan",
+    "index:sync": "pnpm --filter @pixel-media-library/indexer sync",
+    "index:transcribe": "pnpm --filter @pixel-media-library/indexer transcribe",
+    "index:watch": "pnpm --filter @pixel-media-library/indexer watch",
+    "index:status": "pnpm --filter @pixel-media-library/indexer status",
+    "export:serve": "pnpm --filter @pixel-media-library/exporter serve",
+    "export:run": "pnpm --filter @pixel-media-library/exporter run-once"
+  }
+}

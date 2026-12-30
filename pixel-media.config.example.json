@@ -1,0 +1,17 @@
+{
+  "mediaRoots": [
+    "/Volumes/MyMediaDrive"
+  ],
+  "ignoreDirNames": [
+    "Scratch",
+    "Cache"
+  ],
+  "personalPathSegments": [
+    "personal"
+  ],
+  "unwrapRules": [],
+  "brandName": "Pixel Media",
+  "statePath": "~/.pixel-media/state.json",
+  "profilePath": "profile.md",
+  "postExportCommand": ""
+}

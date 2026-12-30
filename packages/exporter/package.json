@@ -1,0 +1,24 @@
+{
+  "name": "@pixel-media-library/exporter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test src/*.test.ts",
+    "serve": "node --import tsx src/serve.ts",
+    "run-once": "node --import tsx src/run.ts"
+  },
+  "dependencies": {
+    "@pixel-media-library/db": "workspace:*",
+    "@pixel-media-library/shared": "workspace:*",
+    "dotenv": "^16.5.0",
+    "drizzle-orm": "^0.44.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

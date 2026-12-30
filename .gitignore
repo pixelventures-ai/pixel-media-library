@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.local
+.env.*.local
+pixel-media.config.json
+profile.md
+local/
+dist/
+.next/
+.vercel/
+*.tsbuildinfo
+.DS_Store
+.superpowers/
