@@ -50,12 +50,26 @@ import {
 } from './gemini.js';
 import { deleteKeyframes, uploadKeyframe } from './r2.js';
 import {
+  appendTranscriptBackup,
+  assertFreeDisk,
+  forEachLimited,
+  planSceneTranscript,
+  readCachedTranscript,
+  readTranscriptBackup,
+  writeCachedTranscript,
+} from './retranscribe.js';
+import {
+  isSpeechFilterAvailable,
   isWhisperAvailable,
   sliceWordsForWindow,
   transcribeVideoWithWhisper,
+  whisperModelLabel,
 } from './whisper.js';
 import {
+  fileIsBack,
+  isGoneForGood,
   loadState as rawLoadState,
+  MISSING_HOLD_DAYS,
   resolveStatePath,
   saveState as rawSaveState,
   type ActiveBatchRecord,
@@ -116,6 +130,8 @@ interface ParsedArgs {
   useWhisper: boolean;
   reconcileOnly: boolean;
   allowMassDelete: boolean;
+  redo: boolean;
+  minFreeGb: number;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -138,6 +154,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     useWhisper: true,
     reconcileOnly: false,
     allowMassDelete: false,
+    redo: false,
+    minFreeGb: 50,
   };
 
   for (let i = 1; i < argv.length; i++) {
@@ -184,6 +202,11 @@ function parseArgs(argv: string[]): ParsedArgs {
       args.reconcileOnly = true;
     } else if (flag === '--allow-mass-delete') {
       args.allowMassDelete = true;
+    } else if (flag === '--redo') {
+      args.redo = true;
+    } else if (flag === '--min-free-gb' && next) {
+      args.minFreeGb = Number(next);
+      i++;
     }
   }
   return args;
@@ -945,10 +968,14 @@ async function runScan(args: ParsedArgs): Promise<void> {
 
       const missingCandidates = [];
       for (const a of dbRootAssets) {
-        if (presentHashes.has(a.contentHash)) continue;
+        if (presentHashes.has(a.contentHash)) {
+          fileIsBack(state, a.localPath);
+          continue;
+        }
         try {
           await fs.access(a.localPath);
           // File still exists on disk (e.g. ignored dir or concurrent copy) — never delete!
+          fileIsBack(state, a.localPath);
         } catch {
           missingCandidates.push(a);
         }
@@ -967,17 +994,27 @@ async function runScan(args: ParsedArgs): Promise<void> {
         continue;
       }
 
+      let held = 0;
       for (const missing of missingCandidates) {
+        // A dry run looks at a copy, so it never starts the clock.
+        const noted = args.dryRun ? { ...state, missingSince: { ...state.missingSince } } : state;
+        if (!isGoneForGood(noted, missing.localPath)) {
+          held++;
+          continue;
+        }
         if (args.dryRun) {
           console.log(`[dry-run] Would delete missing asset: ${missing.localPath}`);
-          deletedCount++;
         } else {
           await deleteAssetCompletely(missing, state);
-          deletedCount++;
+          fileIsBack(state, missing.localPath);
         }
+        deletedCount++;
+      }
+      if (held > 0) {
+        console.log(`[sync] Kept the analysis of ${held} missing file(s). It is removed after ${MISSING_HOLD_DAYS} days.`);
       }
     }
-    if (!args.dryRun && deletedCount > 0) {
+    if (!args.dryRun) {
       await saveState(state);
     }
   }
@@ -1395,12 +1432,15 @@ async function runWatch(args: ParsedArgs): Promise<void> {
           files: addedFiles,
           mode: 'batch',
         });
+        const state = await loadState();
+        for (const added of addedFiles) fileIsBack(state, path.resolve(added));
+        await saveState(state);
       }
 
-      // 2. Process remaining unlinked files only if NOT moved elsewhere and drive is mounted
+      // 2. Note files that disappeared. The watcher never deletes: a file in the Trash can come back,
+      //    and its analysis was paid for. `sync` removes it once it has been gone for the waiting time.
       if (unlinkedFiles.length > 0) {
         const state = await loadState();
-        const db = getDb();
         let stateChanged = false;
         for (const unlinkedPath of unlinkedFiles) {
           const resolved = path.resolve(unlinkedPath);
@@ -1423,20 +1463,9 @@ async function runWatch(args: ParsedArgs): Promise<void> {
             // Confirmed deleted on a mounted root
           }
 
-          const [asset] = await db
-            .select({
-              id: assets.id,
-              contentHash: assets.contentHash,
-              localPath: assets.localPath,
-              filename: assets.filename,
-            })
-            .from(assets)
-            .where(eq(assets.id, known.assetId))
-            .limit(1);
-          if (asset) {
-            await deleteAssetCompletely(asset, state);
-            stateChanged = true;
-          }
+          isGoneForGood(state, resolved);
+          stateChanged = true;
+          console.log(`[watch] ${path.basename(resolved)} is gone. Its analysis is kept for ${MISSING_HOLD_DAYS} days.`);
         }
         if (stateChanged) await saveState(state);
       }
@@ -1677,129 +1706,193 @@ async function runRecoverBatch(batchName: string): Promise<void> {
   }
 }
 
+/**
+ * Transcribes indexed videos that have no transcript, or with `--redo` every video whose transcript was
+ * made with an older recipe. `--dry-run` transcribes and reports but never writes to the database; its
+ * finished transcripts are kept on disk and reused by the real run.
+ */
 async function runTranscribeBackfill(args: ParsedArgs): Promise<void> {
   if (!(await isWhisperAvailable())) {
-    throw new Error('whisper-cli or GGML model not available. Check ~/.media-library/models/');
+    throw new Error('whisper-cli or GGML model not available. Check ~/.pixel-media/models/');
   }
+  const speechFilter = await isSpeechFilterAvailable();
+  if (args.redo && !speechFilter) {
+    throw new Error('--redo needs the speech filter, or it would only replace old invented words with new ones.');
+  }
+  const model = whisperModelLabel(speechFilter);
   const db = getDb();
-  let targets: Array<{
-    id: string;
-    localPath: string;
-    mediaRoot: string;
-    filename: string;
-    is360: boolean;
-  }>;
+  const wanted =
+    args.files.length > 0
+      ? inArray(
+          assets.localPath,
+          args.files.map((fp) => path.resolve(fp)),
+        )
+      : sql`${assets.mediaType} = 'video' AND ${assets.status} = 'indexed' AND ${
+          args.redo ? sql`${assets.transcriptModel} IS DISTINCT FROM ${model}` : sql`${assets.transcriptWords} IS NULL`
+        }`;
+  const rows = await db
+    .select({
+      id: assets.id,
+      contentHash: assets.contentHash,
+      localPath: assets.localPath,
+      mediaRoot: assets.mediaRoot,
+      filename: assets.filename,
+      is360: assets.is360,
+      capturedAt: assets.capturedAt,
+      transcriptWords: assets.transcriptWords,
+      transcriptModel: assets.transcriptModel,
+    })
+    .from(assets)
+    .where(wanted)
+    .orderBy(assets.localPath);
+  const targets = args.limit !== null ? rows.slice(0, args.limit) : rows;
 
-  if (args.files.length > 0) {
-    const resolved = args.files.map((fp) => path.resolve(fp));
-    targets = await db
-      .select({
-        id: assets.id,
-        localPath: assets.localPath,
-        mediaRoot: assets.mediaRoot,
-        filename: assets.filename,
-        is360: assets.is360,
-      })
-      .from(assets)
-      .where(inArray(assets.localPath, resolved));
-  } else {
-    const rows = await db
-      .select({
-        id: assets.id,
-        localPath: assets.localPath,
-        mediaRoot: assets.mediaRoot,
-        filename: assets.filename,
-        is360: assets.is360,
-      })
-      .from(assets)
-      .where(
-        sql`${assets.mediaType} = 'video' AND ${assets.status} = 'indexed' AND ${assets.transcriptWords} IS NULL`,
-      );
-    targets = args.limit !== null ? rows.slice(0, args.limit) : rows;
-  }
-
-  console.log(`[transcribe] Processing ${targets.length} video asset(s) with local Whisper...`);
+  const mode = args.dryRun ? ' (dry run, database untouched)' : '';
+  console.log(`[transcribe] Processing ${targets.length} video asset(s) with ${model}${mode}...`);
   if (targets.length === 0) return;
 
+  const stateDir = path.dirname(resolveStatePath(activeConfig));
+  const cacheDir = path.join(stateDir, 'transcripts');
+  const startedAt = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupFile = path.join(stateDir, 'backups', `transcripts-${startedAt}.jsonl`);
+  const totals = { videos: 0, failed: 0, wordsBefore: 0, wordsAfter: 0, scenes: 0, cleared: 0, reembedded: 0 };
+
+  let failedInARow = 0;
   const tempDir = await createWaveTempDir(`transcribe-${Date.now()}`);
   try {
     for (let i = 0; i < targets.length; i++) {
       const asset = targets[i]!;
-      const res = await transcribeVideoWithWhisper({
-        srcPath: asset.localPath,
-        tempDir,
-      });
+      const label = `[transcribe] ${i + 1}/${targets.length} ${asset.filename}`;
+      await assertFreeDisk(tempDir, args.minFreeGb);
 
-      await db
-        .update(assets)
-        .set({
-          transcriptWords: res.words,
-          transcriptModel: res.model,
-          updatedAt: new Date(),
-        })
-        .where(eq(assets.id, asset.id));
+      let words = await readCachedTranscript(cacheDir, model, asset.contentHash);
+      let seconds = 0;
+      if (!words) {
+        try {
+          const res = await transcribeVideoWithWhisper({ srcPath: asset.localPath, tempDir });
+          words = res.words;
+          seconds = res.elapsedMs / 1000;
+        } catch (err) {
+          // Unplugged drive, moved file or a tool failure: leave the stored transcript exactly as it is.
+          totals.failed++;
+          console.warn(`${label}: skipped, nothing changed (${String(err).slice(0, 200)})`);
+          continue;
+        }
+        await writeCachedTranscript(cacheDir, model, asset.contentHash, words);
+      }
 
       const assetScenes = await db
         .select()
         .from(scenes)
         .where(eq(scenes.assetId, asset.id))
         .orderBy(scenes.sceneIndex);
+      const plans = assetScenes.map((sc) => ({ sc, plan: planSceneTranscript(sc, words) }));
+      const cleared = plans.filter(({ sc, plan }) => sc.transcript && !plan.transcript).length;
+      const reembed = plans.filter(({ plan }) => plan.textChanged).length;
 
-      const cls = classifyConfiguredPath(asset.mediaRoot, asset.localPath);
-      let updatedScenes = 0;
-      let reembedded = 0;
-
-      for (const sc of assetScenes) {
-        const sliced = sliceWordsForWindow(res.words, sc.startSec, sc.endSec);
-        const newTranscript = sliced.text || sc.transcript;
-        const newWords = sliced.words.length > 0 ? sliced.words : null;
-        const newHasSpeech = sliced.words.length > 0 || sc.hasSpeech;
-        const changed = Boolean(sliced.text && sliced.text !== sc.transcript);
-
-        if (changed) {
-          const embText = buildSceneEmbeddingText({
-            projectFolder: cls.projectFolder,
-            subFolder: cls.subFolder,
-            filename: asset.filename,
-            is360: asset.is360,
-            summary: sc.summary,
-            transcript: newTranscript,
-            subjects: sc.subjects,
-            tags: sc.tags,
-            mood: sc.mood,
-            lighting: sc.lighting,
+      if (!args.dryRun) {
+        try {
+          await appendTranscriptBackup(backupFile, {
+            assetId: asset.id,
+            localPath: asset.localPath,
+            transcriptWords: asset.transcriptWords,
+            transcriptModel: asset.transcriptModel,
+            scenes: assetScenes.map((sc) => ({
+              id: sc.id,
+              transcript: sc.transcript,
+              transcriptWords: sc.transcriptWords,
+              hasSpeech: sc.hasSpeech,
+              textEmbedding: sc.textEmbedding,
+            })),
           });
-          const newEmb = await embedSceneText(embText);
+
+          const cls = classifyConfiguredPath(asset.mediaRoot, asset.localPath);
+          const changed = plans.filter(({ plan }) => plan.changed);
+          await forEachLimited(changed, 4, async ({ sc, plan }) => {
+            const textEmbedding = plan.textChanged
+              ? await embedSceneText(
+                  buildSceneEmbeddingText({
+                    projectFolder: cls.projectFolder,
+                    subFolder: cls.subFolder,
+                    filename: asset.filename,
+                    is360: asset.is360,
+                    capturedAtIso: asset.capturedAt?.toISOString() ?? null,
+                    summary: sc.summary,
+                    transcript: plan.transcript,
+                    subjects: sc.subjects,
+                    tags: sc.tags,
+                    mood: sc.mood,
+                    lighting: sc.lighting,
+                  }),
+                )
+              : undefined;
+            await db
+              .update(scenes)
+              .set({
+                transcript: plan.transcript,
+                transcriptWords: plan.words,
+                hasSpeech: plan.hasSpeech,
+                ...(textEmbedding ? { textEmbedding } : {}),
+              })
+              .where(eq(scenes.id, sc.id));
+          });
+          // Last, so a video interrupted halfway still counts as not done and is picked up again.
           await db
-            .update(scenes)
-            .set({
-              transcript: newTranscript,
-              transcriptWords: newWords,
-              hasSpeech: newHasSpeech,
-              textEmbedding: newEmb,
-            })
-            .where(eq(scenes.id, sc.id));
-          reembedded++;
-        } else if (newWords) {
-          await db
-            .update(scenes)
-            .set({
-              transcriptWords: newWords,
-              hasSpeech: newHasSpeech,
-            })
-            .where(eq(scenes.id, sc.id));
+            .update(assets)
+            .set({ transcriptWords: words, transcriptModel: model, updatedAt: new Date() })
+            .where(eq(assets.id, asset.id));
+          failedInARow = 0;
+        } catch (err) {
+          // Not marked done, so the next run picks it up again and reuses the finished transcript.
+          totals.failed++;
+          console.warn(`${label}: not saved, will be retried next run (${String(err).slice(0, 200)})`);
+          if (++failedInARow >= 5) throw new Error('Five saves in a row failed. Check the connection, then run again.');
+          continue;
         }
-        updatedScenes++;
       }
 
+      const before = asset.transcriptWords?.length ?? 0;
+      totals.videos++;
+      totals.wordsBefore += before;
+      totals.wordsAfter += words.length;
+      totals.scenes += assetScenes.length;
+      totals.cleared += cleared;
+      totals.reembedded += reembed;
       console.log(
-        `[transcribe] ${i + 1}/${targets.length} ${asset.filename}: ${res.words.length} word(s) in ${(res.elapsedMs / 1000).toFixed(1)}s | scenes=${updatedScenes} reembedded=${reembedded}`,
+        `${label}: words ${before} -> ${words.length} in ${seconds.toFixed(1)}s | scenes=${assetScenes.length} cleared=${cleared} reembed=${reembed}`,
       );
     }
   } finally {
     await removeWaveTempDir(tempDir);
-    console.log(`[cleanup] Removed local temp dir ${tempDir}`);
+    console.log(
+      `[transcribe] ${args.dryRun ? 'Dry run' : 'Done'}: videos=${totals.videos} skipped=${totals.failed} words ${totals.wordsBefore} -> ${totals.wordsAfter} | scenes=${totals.scenes} cleared=${totals.cleared} reembed=${totals.reembedded}`,
+    );
+    if (!args.dryRun && totals.videos > 0) console.log(`[transcribe] Backup for undo: ${backupFile}`);
   }
+}
+
+/** Puts back every transcript saved in a backup file written by `transcribe`. */
+async function runTranscribeRestore(backupFile: string, dryRun: boolean): Promise<void> {
+  const entries = await readTranscriptBackup(backupFile);
+  const sceneCount = entries.reduce((n, e) => n + e.scenes.length, 0);
+  console.log(`[restore] ${entries.length} video(s), ${sceneCount} scene(s) in ${backupFile}`);
+  if (dryRun) return;
+  const db = getDb();
+  // Oldest entry last, so a video saved twice ends up at its original state.
+  for (const entry of entries.reverse()) {
+    for (const { id, ...saved } of entry.scenes) {
+      await db.update(scenes).set(saved).where(eq(scenes.id, id));
+    }
+    await db
+      .update(assets)
+      .set({
+        transcriptWords: entry.transcriptWords,
+        transcriptModel: entry.transcriptModel,
+        updatedAt: new Date(),
+      })
+      .where(eq(assets.id, entry.assetId));
+  }
+  console.log('[restore] Done.');
 }
 
 async function main() {
@@ -1814,6 +1907,12 @@ async function main() {
     await runScan(args);
   } else if (args.command === 'transcribe-backfill') {
     await runTranscribeBackfill(args);
+  } else if (args.command === 'transcribe-restore') {
+    const backupFile = process.argv[3];
+    if (!backupFile || backupFile.startsWith('--')) {
+      throw new Error('Usage: transcribe-restore <backup.jsonl> [--dry-run]');
+    }
+    await runTranscribeRestore(path.resolve(backupFile), args.dryRun);
   } else if (args.command === 'recover-batch') {
     const batchName = process.argv[3];
     if (!batchName) {
@@ -1822,7 +1921,7 @@ async function main() {
     await runRecoverBatch(batchName);
   } else {
     throw new Error(
-      `Unknown command: ${args.command}. Use scan | sync | transcribe-backfill | watch | status | recover-batch.`,
+      `Unknown command: ${args.command}. Use scan | sync | transcribe-backfill | transcribe-restore | watch | status | recover-batch.`,
     );
   }
 }

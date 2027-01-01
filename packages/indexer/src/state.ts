@@ -56,6 +56,8 @@ export interface LocalIndexerState {
   indexedHashes: Record<string, { assetId: string; localPath: string }>;
   activeBatches: ActiveBatchRecord[];
   lastSyncAt?: string;
+  /** Files that disappeared, and when that was first seen. */
+  missingSince?: Record<string, string>;
 }
 
 export function resolveStatePath(
@@ -88,6 +90,7 @@ export async function loadState(stateFilePath?: string): Promise<LocalIndexerSta
       indexedHashes: parsed.indexedHashes ?? {},
       activeBatches: parsed.activeBatches ?? [],
       lastSyncAt: parsed.lastSyncAt,
+      missingSince: parsed.missingSince ?? {},
     };
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyState();
@@ -104,4 +107,22 @@ export async function saveState(
   const tmpFile = `${target}.tmp.${process.pid}`;
   await fs.writeFile(tmpFile, JSON.stringify(state, null, 2), 'utf8');
   await fs.rename(tmpFile, target);
+}
+
+/** How long a deleted file's analysis is kept, so emptying it from the Trash by mistake costs nothing. */
+export const MISSING_HOLD_DAYS = 30;
+
+/** Notes that a file is missing. True only once it has been missing for the whole waiting time. */
+export function isGoneForGood(state: LocalIndexerState, filePath: string, now = Date.now()): boolean {
+  state.missingSince ??= {};
+  const since = state.missingSince[filePath];
+  if (!since) {
+    state.missingSince[filePath] = new Date(now).toISOString();
+    return false;
+  }
+  return now - Date.parse(since) >= MISSING_HOLD_DAYS * 86_400_000;
+}
+
+export function fileIsBack(state: LocalIndexerState, filePath: string): void {
+  if (state.missingSince) delete state.missingSince[filePath];
 }

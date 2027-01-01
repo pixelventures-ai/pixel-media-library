@@ -27,7 +27,7 @@ You can use **Pixel Media** on its own with its built-in offline AI search, or c
 ### 1. Prerequisites
 - **Node.js 22+** and **pnpm 10+**
 - **FFmpeg** (`brew install ffmpeg`)
-- Optional for `$0` local word-level transcripts: **`whisper.cpp`** (`brew install whisper-cpp`)
+- Optional for `$0` local word-level transcripts: **`whisper.cpp`** (`brew install whisper-cpp`), with two models in `~/.pixel-media/models/`: a Whisper model such as `ggml-large-v3-turbo-q5_0.bin`, and the speech filter [`ggml-silero-v5.1.2.bin`](https://huggingface.co/ggml-org/whisper-vad). Without the filter, Whisper invents words over machine noise. `pnpm index:transcribe --redo` updates transcripts made with older settings; add `--dry-run` to preview.
 - Accounts you own: **Neon Postgres**, **Cloudflare R2** (private bucket), **Google Gemini API**, and **Vercel** (for remote MCP)
 
 ### 2. Install & Configure
