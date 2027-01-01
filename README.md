@@ -81,5 +81,12 @@ If you want programmatic React video rendering (motion graphics, animated word-s
 - **Keep your R2 keyframe bucket private.** Keyframes are fetched server-side with S3 credentials and returned as MCP image blocks.
 - **Personal folders are excluded by default.** Any path segment listed in `personalPathSegments` (default `["personal"]`) is tagged `collection = "personal"` and omitted from `search_media` unless explicitly requested.
 
+## Before You Share a Library
+**Pixel Media Library does not manage who can see what. If more than one person will use it, plan access management first.**
+
+- Anyone with the MCP key or the database address can search everything that was indexed: descriptions, transcripts, file paths and preview pictures. The `personal` setting only changes what a search shows by default. It is not a lock.
+- It does not read or follow the permissions on your original folders. A file that someone cannot open on the drive can still show up in their search.
+- For a team or company, decide who may see what before you index. Index only folders that everyone with access may see, keep a separate library for each group, or put your own sign-in and permission checks in front of it.
+
 ## Roadmap & License
 See [ROADMAP.md](ROADMAP.md) for planned stages. Licensed under the [MIT License](LICENSE).
