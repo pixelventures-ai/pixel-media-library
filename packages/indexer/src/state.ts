@@ -53,7 +53,7 @@ export interface LocalIndexerState {
       assetId?: string;
     }
   >;
-  indexedHashes: Record<string, { assetId: string; localPath: string }>;
+  indexedHashes: Record<string, { assetId: string; localPath: string; otherPaths?: string[] }>;
   activeBatches: ActiveBatchRecord[];
   lastSyncAt?: string;
   /** Files that disappeared, and when that was first seen. */

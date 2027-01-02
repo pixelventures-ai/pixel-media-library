@@ -27,7 +27,8 @@ import {
   type TranscriptWord,
 } from '@pixel-media-library/shared';
 import { computeContentHash } from './fingerprint.js';
-import { probeMediaFile, type MediaProbeResult } from './probe.js';
+import { arrangePlaces, isGone, isThere, plainReason, rootOf, unreadableKey } from './places.js';
+import { probeMediaFile, unreadableProbe, type MediaProbeResult } from './probe.js';
 import {
   createPhotoProxy,
   createVideoProxy,
@@ -91,6 +92,10 @@ let activeConfig: LibraryConfig = {
   profilePath: "profile.md",
 };
 let activeProfileMarkdown = "";
+/** The media roots of this run, with `--roots` applied. */
+let activeRoots: string[] = [];
+/** Assets that could not be read in this run. */
+const unreadable = new Set<string>();
 
 function classifyConfiguredPath(mediaRoot: string, filePath: string) {
   return classifyPath(mediaRoot, filePath, {
@@ -217,18 +222,80 @@ interface DiscoveredFile {
   mediaRoot: string;
   size: number;
   mtimeMs: number;
+  /** Set when not even size and date could be read. */
+  error?: unknown;
 }
 
 interface DiscoveryResult {
   files: DiscoveredFile[];
   mountedRoots: Set<string>;
   rootFileCounts: Map<string, number>;
+  /** Folders and media roots that could not be opened. */
+  unopened: string[];
+  /** What is on the drive but is not something this tool indexes, by kind. */
+  notMedia: Map<string, number>;
+}
+
+/** What a run has to say at its end, so that nothing is left out without a word. */
+interface RunReport {
+  unopened: string[];
+  notMedia: Map<string, number>;
+  /** Files whose entry could not even be written. */
+  unsaved: string[];
+  /** Null until the run has gone through all files. */
+  notTaken: number | null;
+  notTakenNew: number;
+}
+
+function printNotMedia(notMedia: Map<string, number>): void {
+  if (notMedia.size === 0) return;
+  const kinds = [...notMedia].sort((a, b) => b[1] - a[1]).map(([kind, count]) => `${count} ${kind}`);
+  console.log(`Not indexed by this tool: ${kinds.join(', ')}`);
+}
+
+function printUnopened(unopened: string[]): void {
+  if (unopened.length === 0) return;
+  console.error(`[error] ${unopened.length} place(s) could not be opened, so nothing in them was looked at:`);
+  for (const folder of unopened) console.error(`  ${folder}`);
+}
+
+function limitsOf(args: ParsedArgs): string[] {
+  return [
+    args.includePersonal ? '' : '--business-only',
+    args.projects.length > 0 ? `--projects ${args.projects.join(',')}` : '',
+    args.pathPrefix ? `--path-prefix ${args.pathPrefix}` : '',
+    args.limit !== null ? `--limit ${args.limit}` : '',
+    args.reconcileOnly ? '--reconcile-only' : '',
+  ].filter(Boolean);
+}
+
+function printRunReport(args: ParsedArgs, report: RunReport): void {
+  printNotMedia(report.notMedia);
+  if (unreadable.size > 0) {
+    console.warn(
+      `[scan] ${unreadable.size} file(s) could not be read. Each has an entry with the reason and is tried again on the next run.`,
+    );
+  }
+  const limits = limitsOf(args);
+  if (limits.length > 0 && report.notTaken !== null) {
+    console.log(
+      `[scan] Limited run (${limits.join(', ')}): ${report.notTaken} file(s) on disk were not taken, ${report.notTakenNew} of them not in the index yet.`,
+    );
+  }
+  if (report.unsaved.length > 0) {
+    console.error(`[error] ${report.unsaved.length} file(s) failed and could not be noted in the index:`);
+    for (const file of report.unsaved) console.error(`  ${file}`);
+  }
+  printUnopened(report.unopened);
 }
 
 async function discoverMediaFiles(roots: string[]): Promise<DiscoveryResult> {
   const results: DiscoveredFile[] = [];
   const mountedRoots = new Set<string>();
   const rootFileCounts = new Map<string, number>();
+  const unopened: string[] = [];
+  const notMedia = new Map<string, number>();
+  const countNotMedia = (kind: string) => notMedia.set(kind, (notMedia.get(kind) ?? 0) + 1);
 
   for (const rawRoot of roots) {
     const root = path.resolve(rawRoot);
@@ -236,6 +303,7 @@ async function discoverMediaFiles(roots: string[]): Promise<DiscoveryResult> {
       await fs.access(root);
     } catch {
       console.warn(`[warn] Media root unavailable (unmounted?): ${root}`);
+      unopened.push(root);
       continue;
     }
     mountedRoots.add(root);
@@ -247,6 +315,7 @@ async function discoverMediaFiles(roots: string[]): Promise<DiscoveryResult> {
         entries = await fs.readdir(dir, { withFileTypes: true });
       } catch (err) {
         console.warn(`[warn] Cannot read dir ${dir}: ${String(err)}`);
+        unopened.push(dir);
         return;
       }
 
@@ -254,21 +323,33 @@ async function discoverMediaFiles(roots: string[]): Promise<DiscoveryResult> {
 
       for (const entry of entries) {
         if (entry.isDirectory()) {
-          if (shouldIgnoreConfiguredDir(entry.name)) continue;
+          if (shouldIgnoreConfiguredDir(entry.name)) {
+            countNotMedia(`folder "${entry.name}"`);
+            continue;
+          }
           await walk(path.join(dir, entry.name));
         } else if (entry.isFile()) {
-          if (shouldIgnoreFile(entry.name)) continue;
+          if (shouldIgnoreFile(entry.name)) {
+            countNotMedia(
+              entry.name.startsWith('._')
+                ? '._ (written by macOS)'
+                : path.extname(entry.name).toLowerCase() || `"${entry.name}"`,
+            );
+            continue;
+          }
           // Insta360 paired-lens dedup: skip _10_ ONLY when _00_ sibling exists
           const primarySibling = getInsta360PrimarySiblingName(entry.name);
-          if (primarySibling && fileNameSet.has(primarySibling)) continue;
-          const full = path.join(dir, entry.name);
-          try {
-            const st = await fs.stat(full);
-            results.push({ filePath: full, mediaRoot: root, size: st.size, mtimeMs: st.mtimeMs });
-            rootFileCounts.set(root, (rootFileCounts.get(root) ?? 0) + 1);
-          } catch {
-            // Skip unreadable entry
+          if (primarySibling && fileNameSet.has(primarySibling)) {
+            countNotMedia('second lens of a 360 recording (_10_)');
+            continue;
           }
+          const full = path.join(dir, entry.name);
+          const found = await statMediaFile(full, root);
+          if (!found) continue; // Removed since the folder was listed
+          results.push(found);
+          rootFileCounts.set(root, (rootFileCounts.get(root) ?? 0) + 1);
+        } else if (entry.isSymbolicLink()) {
+          countNotMedia('link (not followed)');
         }
       }
     };
@@ -276,92 +357,255 @@ async function discoverMediaFiles(roots: string[]): Promise<DiscoveryResult> {
     await walk(root);
   }
 
-  return { files: results, mountedRoots, rootFileCounts };
+  return { files: results, mountedRoots, rootFileCounts, unopened, notMedia };
+}
+
+/** Null when there is no such file. */
+async function statMediaFile(filePath: string, mediaRoot: string): Promise<DiscoveredFile | null> {
+  try {
+    const st = await fs.stat(filePath);
+    return { filePath, mediaRoot, size: st.size, mtimeMs: st.mtimeMs };
+  } catch (error) {
+    if (!(await isThere(filePath))) return null;
+    return { filePath, mediaRoot, size: 0, mtimeMs: 0, error };
+  }
 }
 
 function findMatchingRoot(filePath: string, roots: string[]): string {
-  const resolved = path.resolve(filePath);
-  for (const root of roots) {
-    const rr = path.resolve(root);
-    if (resolved.startsWith(rr + path.sep) || resolved === rr) return rr;
-  }
-  return path.dirname(resolved);
+  return rootOf(filePath, roots) ?? path.dirname(path.resolve(filePath));
 }
 
+/** True for a file with at least one described scene, so not only the note that it could not be read. */
+const isDescribed = sql<boolean>`EXISTS (
+  SELECT 1 FROM scenes s
+  WHERE s.asset_id = "assets"."id"
+    AND NOT (s.text_embedding IS NULL AND s.visual_embedding IS NULL AND s.keyframe_r2_key = '')
+)`;
+
+/** Makes the local notes say what the index says. Files that are not in it are looked at again. */
 async function syncHashCacheFromDb(state: LocalIndexerState): Promise<void> {
   const db = getDb();
   const rows = await db
     .select({
-      id: assets.id,
-      contentHash: assets.contentHash,
-      localPath: assets.localPath,
+      ...placedColumns,
       status: assets.status,
-      fileSizeBytes: assets.fileSizeBytes,
     })
     .from(assets);
 
+  state.indexedHashes = {};
   for (const row of rows) {
-    if (row.status === 'indexed' || row.status === 'skipped_unusable') {
+    if ((row.status === 'indexed' || row.status === 'skipped_unusable') && row.isDescribed) {
       state.indexedHashes[row.contentHash] = {
         assetId: row.id,
         localPath: row.localPath,
+        otherPaths: row.otherPaths,
       };
     }
+  }
+  for (const [knownPath, known] of Object.entries(state.knownPaths)) {
+    if (!state.indexedHashes[known.contentHash]) delete state.knownPaths[knownPath];
   }
   state.lastSyncAt = new Date().toISOString();
   await saveState(state);
   console.log(`[sync-db] Loaded ${Object.keys(state.indexedHashes).length} indexed hashes from Neon.`);
 }
 
+/** Where a file is, as stored with its entry. One place in a business folder makes the whole file business. */
+function placeFields(main: string, mainRoot: string, others: string[]) {
+  const cls = classifyConfiguredPath(mainRoot, main);
+  const isBusiness =
+    cls.collection === 'business' ||
+    others.some(
+      (p) => classifyConfiguredPath(rootOf(p, activeRoots) ?? path.parse(p).root, p).collection === 'business',
+    );
+  return {
+    localPath: main,
+    mediaRoot: mainRoot,
+    relativePath: cls.relativePath,
+    projectFolder: cls.projectFolder,
+    collection: isBusiness ? ('business' as const) : ('personal' as const),
+    filename: path.basename(main),
+    otherPaths: others,
+  };
+}
+
+const placedColumns = {
+  id: assets.id,
+  contentHash: assets.contentHash,
+  localPath: assets.localPath,
+  mediaRoot: assets.mediaRoot,
+  otherPaths: assets.otherPaths,
+  isDescribed,
+};
+
+/** A file in the index and where it is. */
+interface PlacedAsset {
+  id: string;
+  contentHash: string;
+  localPath: string;
+  mediaRoot: string;
+  otherPaths: string[];
+  isDescribed: boolean;
+}
+
+async function loadPlaced(contentHash: string): Promise<PlacedAsset | null> {
+  const [row] = await getDb().select(placedColumns).from(assets).where(eq(assets.contentHash, contentHash)).limit(1);
+  return row ?? null;
+}
+
+async function savePlaces(asset: PlacedAsset, main: string, others: string[], state: LocalIndexerState): Promise<void> {
+  const mainRoot = main === asset.localPath ? asset.mediaRoot : findMatchingRoot(main, activeRoots);
+  await getDb()
+    .update(assets)
+    .set({ ...placeFields(main, mainRoot, others), updatedAt: new Date() })
+    .where(eq(assets.id, asset.id));
+  for (const p of [asset.localPath, ...asset.otherPaths]) {
+    if (p !== main && !others.includes(p)) delete state.knownPaths[p];
+  }
+  if (state.indexedHashes[asset.contentHash]) {
+    state.indexedHashes[asset.contentHash] = { assetId: asset.id, localPath: main, otherPaths: others };
+  }
+}
+
+/** Looks where a file in the index still is, adds the place just `found`, and stores what changed. */
+async function updatePlaces(
+  asset: PlacedAsset,
+  found: string | null,
+  state: LocalIndexerState,
+  dryRun = false,
+): Promise<{ main: string; allGone: boolean }> {
+  const before = [asset.localPath, ...asset.otherPaths];
+  const { main, others, allGone } = await arrangePlaces(found ? [...before, found] : before, activeRoots);
+  if (allGone) return { main, allGone };
+  if (main !== asset.localPath) {
+    console.log(`[sync] ${dryRun ? 'Would move' : 'Moved'} ($0): ${asset.localPath} -> ${main}`);
+  } else if (found && !before.includes(found)) {
+    console.log(`[sync] ${dryRun ? 'Would note' : 'Noted'} another place ($0): ${found} (also ${main})`);
+  }
+  if (!dryRun && [main, ...others].join('\n') !== before.join('\n')) await savePlaces(asset, main, others, state);
+  return { main, allGone };
+}
+
+/**
+ * The file at this path holds something else now. Its old entry moves on to another place of the old content,
+ * or goes when all it said was "could not be read". A described file without another place stays as it is.
+ */
+async function releasePath(filePath: string, oldHash: string, state: LocalIndexerState): Promise<void> {
+  const old = await loadPlaced(oldHash);
+  if (!old || ![old.localPath, ...old.otherPaths].includes(filePath)) return;
+  const rest = [old.localPath, ...old.otherPaths].filter((p) => p !== filePath);
+  if (rest.length > 0) {
+    const { main, others } = await arrangePlaces(rest, activeRoots);
+    await savePlaces(old, main, others, state);
+  } else if (!old.isDescribed) {
+    await getDb().delete(assets).where(eq(assets.id, old.id));
+  }
+}
+
+/** `probe` is null when the file could not be read, `copies` are more places of the same content. */
 async function upsertAssetRow(
   disc: DiscoveredFile,
   hash: string,
-  probe: MediaProbeResult,
+  probe: MediaProbeResult | null,
   status: 'discovered' | 'proxied' | 'batch_submitted' | 'indexed' | 'skipped_unusable' | 'failed',
+  copies: string[] = [],
 ) {
-  const cls = classifyConfiguredPath(disc.mediaRoot, disc.filePath);
   const db = getDb();
+  const known = await loadPlaced(hash);
+  const { main, others } = await arrangePlaces(
+    [...(known ? [known.localPath, ...known.otherPaths] : []), disc.filePath, ...copies],
+    activeRoots,
+  );
+  const mainRoot =
+    main === known?.localPath
+      ? known.mediaRoot
+      : main === disc.filePath
+        ? disc.mediaRoot
+        : findMatchingRoot(main, activeRoots);
+  const place = placeFields(main, mainRoot, others);
+  const { videoStreams: _streams, hasAudio: _audio, ...metadata } = probe ?? unreadableProbe(disc);
   const [row] = await db
     .insert(assets)
     .values({
       contentHash: hash,
-      localPath: disc.filePath,
-      mediaRoot: disc.mediaRoot,
-      relativePath: cls.relativePath,
-      projectFolder: cls.projectFolder,
-      collection: cls.collection,
-      filename: path.basename(disc.filePath),
-      mediaType: probe.mediaType,
-      is360: probe.is360,
-      capturedAt: probe.capturedAt,
-      durationSec: probe.durationSec,
-      width: probe.width,
-      height: probe.height,
-      aspectRatio: probe.aspectRatio,
-      fps: probe.fps,
-      codec: probe.codec,
-      fileSizeBytes: probe.fileSizeBytes,
-      gpsLat: probe.gpsLat,
-      gpsLon: probe.gpsLon,
+      ...place,
+      ...metadata,
       status,
       indexedModel: GEMINI_ANALYSIS_MODEL,
       embeddingModel: GEMINI_EMBEDDING_MODEL,
     })
     .onConflictDoUpdate({
       target: assets.contentHash,
-      set: {
-        localPath: disc.filePath,
-        mediaRoot: disc.mediaRoot,
-        relativePath: cls.relativePath,
-        projectFolder: cls.projectFolder,
-        collection: cls.collection,
-        filename: path.basename(disc.filePath),
-        updatedAt: new Date(),
-      },
+      set: { ...place, ...(probe ? metadata : {}), updatedAt: new Date() },
     })
     .returning({ id: assets.id, status: assets.status });
 
-  return { row: row!, cls };
+  return { row: row!, cls: classifyConfiguredPath(mainRoot, main) };
+}
+
+/**
+ * Notes why a file could not be read. A file without any described scene gets one scene that says so, which is
+ * what search finds. `persistScenesForAsset` writes over it once the file works.
+ */
+async function markUnreadable(assetId: string, reason: string): Promise<void> {
+  const db = getDb();
+  unreadable.add(assetId);
+  await db
+    .update(assets)
+    .set({ status: 'failed', errorMessage: reason, updatedAt: new Date() })
+    .where(eq(assets.id, assetId));
+  const [asset] = await db
+    .select({ ...placedColumns, projectFolder: assets.projectFolder })
+    .from(assets)
+    .where(eq(assets.id, assetId))
+    .limit(1);
+  if (!asset || asset.isDescribed) return;
+
+  const folder = asset.projectFolder === '<root>' ? path.basename(asset.mediaRoot) : asset.projectFolder;
+  const summary = `Could not be read: ${reason}. ${path.basename(asset.localPath)} in ${folder}`;
+  // Full-text search takes "IMG_1.jpg" as one word, so the name without extension and every folder go in too.
+  const words = [asset.localPath, ...asset.otherPaths].flatMap((p) => {
+    const rel = path.relative(rootOf(p, activeRoots) ?? path.dirname(path.dirname(p)), p);
+    return [path.basename(p), path.parse(p).name, ...rel.split(path.sep).slice(0, -1)];
+  });
+  const note = { summary, subjects: [...new Set(words)], isUsable: false, keyframeR2Key: '' };
+  await db
+    .insert(scenes)
+    .values({ assetId, sceneIndex: 0, ...note })
+    .onConflictDoUpdate({ target: [scenes.assetId, scenes.sceneIndex], set: note });
+}
+
+async function recordUnreadable(
+  disc: DiscoveredFile,
+  hash: string,
+  probe: MediaProbeResult | null,
+  reason: string,
+  state: LocalIndexerState,
+): Promise<void> {
+  const { row } = await upsertAssetRow(disc, hash, probe, 'failed');
+  await markUnreadable(row.id, reason);
+  state.knownPaths[disc.filePath] = {
+    size: disc.size,
+    mtimeMs: disc.mtimeMs,
+    contentHash: hash,
+    status: 'failed',
+    assetId: row.id,
+  };
+}
+
+/** Every file that is not fully described, by each of its places. Files in a running batch are left alone. */
+async function loadUnfinished(state: LocalIndexerState): Promise<Map<string, string>> {
+  const inBatch = new Set(state.activeBatches.flatMap((b) => b.waveItems.map((w) => w.assetId)));
+  const rows = await getDb()
+    .select(placedColumns)
+    .from(assets)
+    .where(sql`${assets.status} = 'failed' OR NOT ${isDescribed}`);
+  const byPath = new Map<string, string>();
+  for (const row of rows) {
+    if (inBatch.has(row.id)) continue;
+    for (const place of [row.localPath, ...row.otherPaths]) byPath.set(place, row.contentHash);
+  }
+  return byPath;
 }
 
 async function deleteAssetCompletely(
@@ -444,6 +688,72 @@ async function ensureAssetWhisperTranscript(
   }
 }
 
+/** One file is at fault, so the run goes on with the others. */
+class UnreadableFileError extends Error {}
+
+/** An unplugged drive is not the fault of its files: the run stops, and nothing is noted about them. */
+async function assertDriveThere(mediaRoot: string): Promise<void> {
+  if (await isThere(mediaRoot)) return;
+  throw new Error(`${mediaRoot} is no longer there (unplugged?). Stopped. Run again once it is back.`);
+}
+
+/** Stores the scenes of one result. Returns null, with the reason in `errors`, when the file itself is at fault. */
+async function persistOrNote(
+  item: ActiveBatchWaveItem,
+  errors: Map<string, string>,
+  scenesList: Parameters<typeof persistScenesForAsset>[1],
+  waveTempDir: string,
+  words: TranscriptWord[] | null,
+): Promise<{ sceneCount: number; anyUsable: boolean } | null> {
+  try {
+    return await persistScenesForAsset(item, scenesList, waveTempDir, words);
+  } catch (err) {
+    if (!(err instanceof UnreadableFileError)) throw err;
+    errors.set(item.assetId, err.message);
+    return null;
+  }
+}
+
+/** Writes how each file of a wave ended, in the index and in the local notes. */
+async function finishAssets(
+  items: ActiveBatchWaveItem[],
+  usable: Map<string, boolean>,
+  errors: Map<string, string>,
+  state: LocalIndexerState,
+): Promise<void> {
+  const db = getDb();
+  for (const item of new Map(items.map((i) => [i.assetId, i])).values()) {
+    const err = errors.get(item.assetId);
+    const finalStatus = err ? 'failed' : usable.get(item.assetId) ? 'indexed' : 'skipped_unusable';
+    if (err) {
+      console.warn(`[warn] ${item.filename}: ${err}`);
+      await markUnreadable(item.assetId, err);
+    } else {
+      const [row] = await db
+        .update(assets)
+        .set({ status: finalStatus, errorMessage: null, updatedAt: new Date() })
+        .where(eq(assets.id, item.assetId))
+        .returning({ localPath: assets.localPath, otherPaths: assets.otherPaths });
+      unreadable.delete(item.assetId);
+      state.indexedHashes[item.contentHash] = {
+        assetId: item.assetId,
+        localPath: row?.localPath ?? item.localPath,
+        otherPaths: row?.otherPaths ?? [],
+      };
+    }
+    // Moved in the meantime: the next scan knows it by its content.
+    const st = await fs.stat(item.localPath).catch(() => null);
+    if (!st) continue;
+    state.knownPaths[item.localPath] = {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      contentHash: item.contentHash,
+      status: finalStatus,
+      assetId: item.assetId,
+    };
+  }
+}
+
 async function persistScenesForAsset(
   item: ActiveBatchWaveItem,
   scenesList: Array<{
@@ -511,6 +821,10 @@ async function persistScenesForAsset(
       atSec: midSec,
       is360: item.is360,
       videoStreams: item.videoStreams,
+    }).catch(async (err) => {
+      await assertDriveThere(item.mediaRoot);
+      if (!(await isThere(item.localPath))) throw new UnreadableFileError('it was moved or deleted while it was being read');
+      throw new UnreadableFileError(`no picture could be taken from it (${plainReason(err)})`);
     });
 
     const { key: r2Key, uri: r2Uri } = await uploadKeyframe(item.assetId, sceneIndex, kfBuf);
@@ -645,6 +959,13 @@ async function finalizeActiveBatch(
         .update(batchJobs)
         .set({ status: String(job.state), completedAt: new Date() })
         .where(eq(batchJobs.geminiBatchName, batchRec.geminiBatchName));
+      const reason = `no description came back (${plainReason(errMsg)})`;
+      await finishAssets(
+        batchRec.waveItems,
+        new Map(),
+        new Map(batchRec.waveItems.map((w) => [w.assetId, reason])),
+        state,
+      );
       throw new Error(`Batch failed: ${errMsg}`);
     }
 
@@ -661,7 +982,7 @@ async function finalizeActiveBatch(
     for (const item of batchRec.waveItems) {
       const res = byKey.get(item.key);
       if (!res || !res.parsed) {
-        assetErrorMap.set(item.assetId, res?.error ?? 'Missing batch result');
+        assetErrorMap.set(item.assetId, `no description came back (${plainReason(res?.error ?? 'missing in the batch')})`);
         continue;
       }
       totalInput += res.inputTokens;
@@ -680,46 +1001,13 @@ async function finalizeActiveBatch(
         whisperCache,
       );
 
-      const { sceneCount, anyUsable } = await persistScenesForAsset(
-        item,
-        res.parsed.scenes,
-        batchRec.waveTempDir,
-        whisperWords,
-      );
-      totalScenes += sceneCount;
-      assetUsableMap.set(item.assetId, (assetUsableMap.get(item.assetId) ?? false) || anyUsable);
+      const saved = await persistOrNote(item, assetErrorMap, res.parsed.scenes, batchRec.waveTempDir, whisperWords);
+      if (!saved) continue;
+      totalScenes += saved.sceneCount;
+      assetUsableMap.set(item.assetId, (assetUsableMap.get(item.assetId) ?? false) || saved.anyUsable);
     }
 
-    const seenAssets = new Set<string>();
-    for (const item of batchRec.waveItems) {
-      if (seenAssets.has(item.assetId)) continue;
-      seenAssets.add(item.assetId);
-
-      const err = assetErrorMap.get(item.assetId);
-      if (err) {
-        await db
-          .update(assets)
-          .set({ status: 'failed', errorMessage: err, updatedAt: new Date() })
-          .where(eq(assets.id, item.assetId));
-        continue;
-      }
-      const isUsable = assetUsableMap.get(item.assetId) ?? false;
-      const finalStatus = isUsable ? 'indexed' : 'skipped_unusable';
-      await db
-        .update(assets)
-        .set({ status: finalStatus, errorMessage: null, updatedAt: new Date() })
-        .where(eq(assets.id, item.assetId));
-
-      state.indexedHashes[item.contentHash] = { assetId: item.assetId, localPath: item.localPath };
-      const st = await fs.stat(item.localPath);
-      state.knownPaths[item.localPath] = {
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        contentHash: item.contentHash,
-        status: finalStatus,
-        assetId: item.assetId,
-      };
-    }
+    await finishAssets(batchRec.waveItems, assetUsableMap, assetErrorMap, state);
 
     await db
       .update(batchJobs)
@@ -745,7 +1033,19 @@ async function finalizeActiveBatch(
   }
 }
 
-async function runScan(args: ParsedArgs): Promise<void> {
+/** Scans and indexes, then says what was left out. False when something could not be opened or noted. */
+async function runScan(args: ParsedArgs): Promise<boolean> {
+  const report: RunReport = { unopened: [], notMedia: new Map(), unsaved: [], notTaken: null, notTakenNew: 0 };
+  unreadable.clear();
+  try {
+    await scanAndIndex(args, report);
+  } finally {
+    printRunReport(args, report);
+  }
+  return report.unopened.length + report.unsaved.length === 0;
+}
+
+async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> {
   const state = await loadState();
   if (args.syncDb) {
     await syncHashCacheFromDb(state);
@@ -765,14 +1065,14 @@ async function runScan(args: ParsedArgs): Promise<void> {
 
   if (args.files.length > 0) {
     discovered = [];
-    for (const fp of args.files) {
-      const st = await fs.stat(fp);
-      discovered.push({
-        filePath: path.resolve(fp),
-        mediaRoot: findMatchingRoot(fp, args.roots),
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-      });
+    for (const fp of args.files.map((f) => path.resolve(f))) {
+      if (!getMediaType(fp)) {
+        report.notMedia.set(fp, 1);
+        continue;
+      }
+      const found = await statMediaFile(fp, findMatchingRoot(fp, args.roots));
+      if (found) discovered.push(found);
+      else report.unopened.push(fp);
     }
   } else {
     // Discover ALL files across mounted roots (both business & personal) BEFORE filtering
@@ -781,6 +1081,8 @@ async function runScan(args: ParsedArgs): Promise<void> {
     discovered = disc.files;
     mountedRoots = disc.mountedRoots;
     rootFileCounts = disc.rootFileCounts;
+    report.unopened = disc.unopened;
+    report.notMedia = disc.notMedia;
   }
 
   console.log(`[scan] Discovered ${discovered.length} candidate media file(s).`);
@@ -793,76 +1095,87 @@ async function runScan(args: ParsedArgs): Promise<void> {
     !args.pathPrefix &&
     args.limit === null;
   const presentHashes = new Set<string>();
-  const seenPendingHashes = new Set<string>();
   let skippedCount = 0;
-  let dupSkippedCount = 0;
+  let copyCount = 0;
   let movedCount = 0;
   let deletedCount = 0;
-  let probeFailedCount = 0;
-  const pending: Array<{ disc: DiscoveredFile; hash: string; probe: MediaProbeResult }> = [];
+  const pending: Array<{ disc: DiscoveredFile; hash: string; probe: MediaProbeResult; copies: string[] }> = [];
+  const pendingByHash = new Map<string, (typeof pending)[number]>();
+
+  // Entries without a full description do not count as done, whatever the local notes say.
+  const unfinished = args.dryRun ? new Map<string, string>() : await loadUnfinished(state);
+  for (const hash of unfinished.values()) delete state.indexedHashes[hash];
+
+  const isWanted = (cls: ReturnType<typeof classifyConfiguredPath>): boolean => {
+    if (!args.includePersonal && cls.collection !== 'business') return false;
+    if (projectSet && !projectSet.has(cls.projectFolder.toLowerCase())) return false;
+    if (!args.pathPrefix) return true;
+    const relLower = cls.relativePath.toLowerCase();
+    return relLower === args.pathPrefix || relLower.startsWith(`${args.pathPrefix}/`);
+  };
+  const inIndex = placesInState(state);
+  let notTaken = 0;
+  const leaveOut = (disc: DiscoveredFile) => {
+    notTaken++;
+    if (!isInIndex(inIndex, disc)) report.notTakenNew++;
+  };
+
+  // Called when the new entry is written, never before: a run that stops early leaves no gap.
+  const releaseOldContent = async (hash: string, paths: string[]) => {
+    for (const p of paths) {
+      const oldHash = unfinished.get(p) ?? inIndex.get(p)?.contentHash;
+      if (oldHash && oldHash !== hash) await releasePath(p, oldHash, state);
+    }
+  };
 
   for (const disc of discovered) {
     const clsFast = classifyConfiguredPath(disc.mediaRoot, disc.filePath);
     // During targeted/business-only scans (not full reconcile), skip personal & out-of-prefix files BEFORE hashing
-    if (!doFullReconcile && args.files.length === 0) {
-      if (!args.includePersonal && clsFast.collection !== 'business') continue;
-      if (projectSet && !projectSet.has(clsFast.projectFolder.toLowerCase())) continue;
-      if (args.pathPrefix) {
-        const relLower = clsFast.relativePath.toLowerCase();
-        if (relLower !== args.pathPrefix && !relLower.startsWith(`${args.pathPrefix}/`)) continue;
-      }
-    }
-
-    // Fast path: unchanged known path already indexed
-    const known = state.knownPaths[disc.filePath];
-    if (
-      known &&
-      known.size === disc.size &&
-      Math.abs(known.mtimeMs - disc.mtimeMs) < 1 &&
-      (known.status === 'indexed' || known.status === 'skipped_unusable')
-    ) {
-      presentHashes.add(known.contentHash);
-      skippedCount++;
+    if (!doFullReconcile && args.files.length === 0 && !isWanted(clsFast)) {
+      leaveOut(disc);
       continue;
     }
 
-    const { hash } = await computeContentHash(disc.filePath, disc.size);
+    const known = state.knownPaths[disc.filePath];
+    const isUnchanged =
+      known &&
+      known.size === disc.size &&
+      Math.abs(known.mtimeMs - disc.mtimeMs) < 1 &&
+      (known.status === 'indexed' || known.status === 'skipped_unusable') &&
+      !unfinished.has(disc.filePath);
+
+    let hash: string;
+    let readError: unknown = disc.error ?? (disc.size === 0 ? 'the file is empty' : null);
+    if (isUnchanged) {
+      hash = known.contentHash;
+    } else {
+      hash = unreadableKey(disc.filePath);
+      try {
+        if (!readError) hash = (await computeContentHash(disc.filePath, disc.size)).hash;
+      } catch (err) {
+        await assertDriveThere(disc.mediaRoot);
+        if (!(await isThere(disc.filePath))) continue; // Removed since the folder was listed
+        readError = err;
+      }
+    }
+    presentHashes.add(hash);
+
     const existing = state.indexedHashes[hash];
     if (existing) {
-      presentHashes.add(hash);
-      if (existing.localPath !== disc.filePath) {
-        // Check if original path still exists on disk — if so, this is a duplicate copy, NOT a move!
-        let originalExists = false;
-        try {
-          await fs.access(existing.localPath);
-          originalExists = true;
-        } catch {
-          originalExists = false;
-        }
-        if (originalExists) {
-          dupSkippedCount++;
-          skippedCount++;
-          continue;
-        }
-
-        // File moved or renamed anywhere on the drive (including business <-> personal): $0 API spend!
-        const cls = clsFast;
+      // Already described: this is its main place, one more place, or where it moved to. $0.
+      const isMain = existing.localPath === disc.filePath;
+      const isKnownCopy =
+        existing.otherPaths?.includes(disc.filePath) && !(await isGone(existing.localPath, activeRoots));
+      let main: string | null = existing.localPath;
+      if (!isMain && !isKnownCopy) {
+        const asset = args.dryRun
+          ? { id: existing.assetId, contentHash: hash, mediaRoot: '', otherPaths: [], isDescribed: true, ...existing }
+          : await loadPlaced(hash);
+        main = asset && (await updatePlaces(asset, disc.filePath, state, args.dryRun)).main;
+      }
+      if (main) {
         if (!args.dryRun) {
-          const db = getDb();
-          await db
-            .update(assets)
-            .set({
-              localPath: disc.filePath,
-              mediaRoot: disc.mediaRoot,
-              relativePath: cls.relativePath,
-              projectFolder: cls.projectFolder,
-              collection: cls.collection,
-              filename: path.basename(disc.filePath),
-              updatedAt: new Date(),
-            })
-            .where(eq(assets.contentHash, hash));
-          delete state.knownPaths[existing.localPath];
-          state.indexedHashes[hash] = { assetId: existing.assetId, localPath: disc.filePath };
+          await releaseOldContent(hash, [disc.filePath]);
           state.knownPaths[disc.filePath] = {
             size: disc.size,
             mtimeMs: disc.mtimeMs,
@@ -870,81 +1183,63 @@ async function runScan(args: ParsedArgs): Promise<void> {
             status: 'indexed',
             assetId: existing.assetId,
           };
-          await saveState(state);
         }
-        console.log(
-          `[sync] ${args.dryRun ? 'Would move' : 'Moved'} ($0): ${existing.localPath} -> ${disc.filePath} (${cls.collection})`,
-        );
-        movedCount++;
-      } else {
-        state.knownPaths[disc.filePath] = {
-          size: disc.size,
-          mtimeMs: disc.mtimeMs,
-          contentHash: hash,
-          status: 'indexed',
-          assetId: existing.assetId,
-        };
-        skippedCount++;
+        if (main !== existing.localPath) {
+          movedCount++;
+        } else {
+          skippedCount++;
+          if (!isMain) copyCount++;
+        }
+        continue;
       }
-      continue;
-    }
-
-    if (args.reconcileOnly) continue;
-
-    if (!args.includePersonal && clsFast.collection !== 'business') continue;
-    if (projectSet && !projectSet.has(clsFast.projectFolder.toLowerCase())) continue;
-    if (args.pathPrefix) {
-      const relLower = clsFast.relativePath.toLowerCase();
-      if (relLower !== args.pathPrefix && !relLower.startsWith(`${args.pathPrefix}/`)) continue;
-    }
-    if (seenPendingHashes.has(hash)) {
-      dupSkippedCount++;
+      delete state.indexedHashes[hash]; // The index has no such file any more: take it as new
+    } else if (isUnchanged) {
       skippedCount++;
       continue;
     }
-    if (args.limit !== null && pending.length >= args.limit) continue;
 
-    let probe: MediaProbeResult;
+    if (args.reconcileOnly || !isWanted(clsFast)) {
+      leaveOut(disc);
+      continue;
+    }
+    const samePending = pendingByHash.get(hash);
+    if (samePending) {
+      samePending.copies.push(disc.filePath);
+      copyCount++;
+      continue;
+    }
+    if (args.limit !== null && pending.length >= args.limit) {
+      leaveOut(disc);
+      continue;
+    }
+
+    let probe: MediaProbeResult | null = null;
     try {
-      probe = await probeMediaFile(disc.filePath);
+      if (!readError) probe = await probeMediaFile(disc.filePath);
+      if (probe?.mediaType === 'video' && probe.videoStreams === 0) readError = 'there is no picture track in this video';
     } catch (err) {
-      probeFailedCount++;
-      console.warn(`[warn] Probe failed, skipping ${disc.filePath}: ${String(err)}`);
-      continue;
-    }
-
-    if (probe.mediaType === 'video' && probe.videoStreams === 0) {
-      console.warn(
-        `[warn] Video has 0 video streams (empty/corrupt stub), marking skipped_unusable: ${disc.filePath}`,
-      );
-      if (!args.dryRun) {
-        const db = getDb();
-        const { row } = await upsertAssetRow(disc, hash, probe, 'skipped_unusable');
-        await db
-          .update(assets)
-          .set({
-            status: 'skipped_unusable',
-            errorMessage: 'No video stream found (empty/corrupt stub)',
-            updatedAt: new Date(),
-          })
-          .where(eq(assets.id, row.id));
-        state.indexedHashes[hash] = { assetId: row.id, localPath: disc.filePath };
-        state.knownPaths[disc.filePath] = {
-          size: disc.size,
-          mtimeMs: disc.mtimeMs,
-          contentHash: hash,
-          status: 'skipped_unusable',
-          assetId: row.id,
-        };
-        await saveState(state);
+      const { code, syscall } = err as NodeJS.ErrnoException;
+      if (code === 'ENOENT' && syscall?.startsWith('spawn')) {
+        throw new Error('ffprobe was not found. Install FFmpeg, then run again.');
       }
-      skippedCount++;
+      await assertDriveThere(disc.mediaRoot);
+      readError = err;
+    }
+    if (readError || !probe) {
+      const reason = plainReason(readError);
+      console.warn(`[warn] ${args.dryRun ? 'Would note as unreadable' : 'Could not be read'}: ${disc.filePath} (${reason})`);
+      if (!args.dryRun) {
+        await recordUnreadable(disc, hash, probe, reason, state);
+        await releaseOldContent(hash, [disc.filePath]);
+      }
       continue;
     }
 
-    seenPendingHashes.add(hash);
-    pending.push({ disc, hash, probe });
+    const item = { disc, hash, probe, copies: [] };
+    pendingByHash.set(hash, item);
+    pending.push(item);
   }
+  report.notTaken = notTaken;
 
   // Safe deletion reconciliation (only on full-root sync/reconcile when drives are mounted & non-empty)
   if (doFullReconcile) {
@@ -957,26 +1252,19 @@ async function runScan(args: ParsedArgs): Promise<void> {
       }
 
       const dbRootAssets = await db
-        .select({
-          id: assets.id,
-          contentHash: assets.contentHash,
-          localPath: assets.localPath,
-          filename: assets.filename,
-        })
+        .select({ ...placedColumns, filename: assets.filename })
         .from(assets)
         .where(eq(assets.mediaRoot, root));
 
       const missingCandidates = [];
       for (const a of dbRootAssets) {
-        if (presentHashes.has(a.contentHash)) {
+        // Lets go of copies that are gone, and makes one the main place when that is gone.
+        const places = a.otherPaths.length > 0 ? await updatePlaces(a, null, state, args.dryRun) : null;
+        if (places && places.main !== a.localPath) movedCount++;
+        // A file that is still on disk (e.g. in an ignored or locked folder) is never deleted!
+        if (presentHashes.has(a.contentHash) || (places ? !places.allGone : await isThere(a.localPath))) {
           fileIsBack(state, a.localPath);
-          continue;
-        }
-        try {
-          await fs.access(a.localPath);
-          // File still exists on disk (e.g. ignored dir or concurrent copy) — never delete!
-          fileIsBack(state, a.localPath);
-        } catch {
+        } else {
           missingCandidates.push(a);
         }
       }
@@ -1020,7 +1308,7 @@ async function runScan(args: ParsedArgs): Promise<void> {
   }
 
   console.log(
-    `[scan] skipped=${skippedCount} duplicates=${dupSkippedCount} moved=${movedCount} deleted=${deletedCount} probeFailed=${probeFailedCount} queued=${pending.length}`,
+    `[scan] skipped=${skippedCount} copies=${copyCount} moved=${movedCount} deleted=${deletedCount} unreadable=${unreadable.size} queued=${pending.length}`,
   );
 
   if (args.reconcileOnly || pending.length === 0) {
@@ -1090,7 +1378,9 @@ async function runScan(args: ParsedArgs): Promise<void> {
       let totalScenes = 0;
       try {
         const whisperCache = new Map<string, TranscriptWord[]>();
-        for (const item of waveItems) {
+        const usable = new Map<string, boolean>();
+        const errors = new Map<string, string>();
+        for (const [i, item] of waveItems.entries()) {
           const prompt = buildEditorialPrompt({
             projectFolder: item.projectFolder,
             subFolder: item.subFolder,
@@ -1104,43 +1394,31 @@ async function runScan(args: ParsedArgs): Promise<void> {
             gpsLat: item.gpsLat,
             gpsLon: item.gpsLon,
           }, activeProfileMarkdown);
-          const res = await analyzeRealtime(item.uploadedFileUri, item.uploadedMimeType, prompt);
-          totalIn += res.inputTokens;
-          totalOut += res.outputTokens;
-          const whisperWords = await ensureAssetWhisperTranscript(
-            {
-              id: item.assetId,
-              localPath: item.localPath,
-              mediaType: item.mediaType,
-              hasAudio: item.hasAudio,
-              filename: item.filename,
-            },
-            waveTempDir,
-            args.useWhisper,
-            whisperCache,
-          );
-          const { sceneCount, anyUsable } = await persistScenesForAsset(
-            item,
-            res.parsed.scenes,
-            waveTempDir,
-            whisperWords,
-          );
-          totalScenes += sceneCount;
-          const db = getDb();
-          const finalStatus = anyUsable ? 'indexed' : 'skipped_unusable';
-          await db
-            .update(assets)
-            .set({ status: finalStatus, updatedAt: new Date() })
-            .where(eq(assets.id, item.assetId));
-          state.indexedHashes[item.contentHash] = { assetId: item.assetId, localPath: item.localPath };
-          const st = await fs.stat(item.localPath);
-          state.knownPaths[item.localPath] = {
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-            contentHash: item.contentHash,
-            status: finalStatus,
-            assetId: item.assetId,
-          };
+          const res = await analyzeRealtime(item.uploadedFileUri, item.uploadedMimeType, prompt).catch((err) => {
+            errors.set(item.assetId, `no description came back (${plainReason(err)})`);
+            return null;
+          });
+          if (res) {
+            totalIn += res.inputTokens;
+            totalOut += res.outputTokens;
+            const whisperWords = await ensureAssetWhisperTranscript(
+              {
+                id: item.assetId,
+                localPath: item.localPath,
+                mediaType: item.mediaType,
+                hasAudio: item.hasAudio,
+                filename: item.filename,
+              },
+              waveTempDir,
+              args.useWhisper,
+              whisperCache,
+            );
+            const saved = await persistOrNote(item, errors, res.parsed.scenes, waveTempDir, whisperWords);
+            totalScenes += saved?.sceneCount ?? 0;
+            usable.set(item.assetId, (usable.get(item.assetId) ?? false) || Boolean(saved?.anyUsable));
+          }
+          // The parts of a long video follow each other, so this was its last one.
+          if (waveItems[i + 1]?.assetId !== item.assetId) await finishAssets([item], usable, errors, state);
         }
         const actualUsd = calculateActualCostUsd(totalIn, totalOut, totalScenes, 'realtime');
         totalWaveScenes += totalScenes;
@@ -1219,7 +1497,6 @@ async function runScan(args: ParsedArgs): Promise<void> {
   try {
     for (let idx = 0; idx < pending.length; idx++) {
       const item = pending[idx]!;
-      let assetId: string | null = null;
       const assetItems: ActiveBatchWaveItem[] = [];
       const assetLocalFiles: string[] = [];
       let assetBytes = 0;
@@ -1228,8 +1505,9 @@ async function runScan(args: ParsedArgs): Promise<void> {
         console.log(
           `[proxy] ${idx + 1}/${pending.length} ${path.basename(item.disc.filePath)} (${item.probe.mediaType}${item.probe.is360 ? ' 360' : ''}${item.probe.durationSec ? `, ${Math.round(item.probe.durationSec)}s` : ''})`,
         );
-        const { row, cls } = await upsertAssetRow(item.disc, item.hash, item.probe, 'proxied');
-        assetId = row.id;
+        const { row, cls } = await upsertAssetRow(item.disc, item.hash, item.probe, 'proxied', item.copies);
+        const assetId = row.id;
+        await releaseOldContent(item.hash, [item.disc.filePath, ...item.copies]);
 
         if (item.probe.mediaType === 'photo') {
           const proxyPath = path.join(waveTempDir, `${assetId}.jpg`);
@@ -1324,13 +1602,12 @@ async function runScan(args: ParsedArgs): Promise<void> {
         for (const lf of assetLocalFiles) {
           await fs.rm(lf, { force: true }).catch(() => {});
         }
-        if (assetId) {
-          const db = getDb();
-          await db
-            .update(assets)
-            .set({ status: 'failed', errorMessage: String(err).slice(0, 1000), updatedAt: new Date() })
-            .where(eq(assets.id, assetId))
-            .catch(() => {});
+        await assertDriveThere(item.disc.mediaRoot);
+        try {
+          await recordUnreadable(item.disc, item.hash, item.probe, plainReason(err), state);
+        } catch (saveErr) {
+          console.warn(`[warn] Could not note this in the index: ${String(saveErr)}`);
+          report.unsaved.push(item.disc.filePath);
         }
         continue;
       }
@@ -1363,25 +1640,74 @@ async function runScan(args: ParsedArgs): Promise<void> {
     throw err;
   }
   console.log(
-    `[scan] Complete. totalScenes=${totalWaveScenes} totalIn=${totalWaveInput} totalOut=${totalWaveOutput} totalActualUsd=$${totalWaveUsd.toFixed(6)} failedAssets=${failedAssetsCount} probeFailed=${probeFailedCount}`,
+    `[scan] Complete. totalScenes=${totalWaveScenes} totalIn=${totalWaveInput} totalOut=${totalWaveOutput} totalActualUsd=$${totalWaveUsd.toFixed(6)} failedAssets=${failedAssetsCount}`,
   );
 }
 
-async function runStatus(args: ParsedArgs): Promise<void> {
-  const state = await loadState();
-  const { files } = await discoverMediaFiles(args.roots);
-  let business = 0;
-  let personal = 0;
-  let cachedIndexed = 0;
-  for (const f of files) {
-    const cls = classifyConfiguredPath(f.mediaRoot, f.filePath);
-    if (cls.collection === 'personal') personal++;
-    else business++;
-    if (state.knownPaths[f.filePath]?.status === 'indexed') cachedIndexed++;
+type PlaceInIndex = { contentHash: string; size: number | null; isUnreadable: boolean };
+
+/** Every path the local notes have in the index. */
+function placesInState(state: LocalIndexerState): Map<string, PlaceInIndex> {
+  const places = new Map<string, PlaceInIndex>();
+  for (const [contentHash, entry] of Object.entries(state.indexedHashes)) {
+    for (const p of [entry.localPath, ...(entry.otherPaths ?? [])]) {
+      places.set(p, { contentHash, size: null, isUnreadable: false });
+    }
   }
+  for (const [p, known] of Object.entries(state.knownPaths)) {
+    places.set(p, { contentHash: known.contentHash, size: known.size, isUnreadable: known.status === 'failed' });
+  }
+  return places;
+}
+
+async function placesInDb(): Promise<Map<string, PlaceInIndex>> {
+  const rows = await getDb()
+    .select({
+      contentHash: assets.contentHash,
+      localPath: assets.localPath,
+      otherPaths: assets.otherPaths,
+      size: assets.fileSizeBytes,
+      status: assets.status,
+    })
+    .from(assets)
+    .where(sql`EXISTS (SELECT 1 FROM scenes s WHERE s.asset_id = ${assets.id})`);
+  return new Map(
+    rows.flatMap((row) =>
+      [row.localPath, ...row.otherPaths].map((p) => [
+        p,
+        { contentHash: row.contentHash, size: row.size, isUnreadable: row.status === 'failed' },
+      ]),
+    ),
+  );
+}
+
+/** False for a new file, and for one that was replaced by something of another size. */
+function isInIndex(places: Map<string, PlaceInIndex>, disc: DiscoveredFile): boolean {
+  const place = places.get(disc.filePath);
+  return place !== undefined && (place.size === null || place.size === disc.size);
+}
+
+function printNotInIndex(files: DiscoveredFile[], places: Map<string, PlaceInIndex>): void {
+  const missing = files.filter((f) => !isInIndex(places, f));
+  const personal = missing.filter(
+    (f) => classifyConfiguredPath(f.mediaRoot, f.filePath).collection === 'personal',
+  ).length;
+  console.log(
+    `Not in the index yet: ${missing.length} (business=${missing.length - personal}, personal=${personal})`,
+  );
+  const failed = files.filter((f) => isInIndex(places, f) && places.get(f.filePath)!.isUnreadable).length;
+  console.log(`In the index, but could not be read: ${failed}`);
+}
+
+async function runStatus(args: ParsedArgs): Promise<boolean> {
+  const state = await loadState();
+  const { files, unopened, notMedia } = await discoverMediaFiles(args.roots);
+  const personal = files.filter(
+    (f) => classifyConfiguredPath(f.mediaRoot, f.filePath).collection === 'personal',
+  ).length;
   console.log(`Media roots: ${args.roots.join(', ')}`);
-  console.log(`Discovered: ${files.length} (business=${business}, personal=${personal})`);
-  console.log(`Local state indexed paths: ${cachedIndexed}`);
+  console.log(`Discovered: ${files.length} (business=${files.length - personal}, personal=${personal})`);
+  printNotInIndex(files, args.checkDb ? await placesInDb() : placesInState(state));
   console.log(`Local state indexed hashes: ${Object.keys(state.indexedHashes).length}`);
   console.log(`Active in-flight Gemini batches: ${state.activeBatches.length}`);
 
@@ -1397,7 +1723,13 @@ async function runStatus(args: ParsedArgs): Promise<void> {
       .groupBy(assets.collection, assets.status);
     console.log('Neon DB asset counts:', assetCounts);
   }
+  printNotMedia(notMedia);
+  printUnopened(unopened);
+  return unopened.length === 0;
 }
+
+/** How long the watcher waits for more files before it starts. Shorter in tests. */
+const WATCH_DELAY_MS = Number(process.env.PIXEL_MEDIA_WATCH_DELAY_MS) || 120_000;
 
 async function runWatch(args: ParsedArgs): Promise<void> {
   console.log(`[watch] Starting incremental watcher on: ${args.roots.join(', ')}`);
@@ -1408,16 +1740,23 @@ async function runWatch(args: ParsedArgs): Promise<void> {
   let debounceTimer: NodeJS.Timeout | null = null;
   let running = false;
 
-  const scheduleFlush = () => {
+  const scheduleFlush = (delayMs = WATCH_DELAY_MS) => {
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       void flush();
-    }, 120_000);
+    }, delayMs);
+  };
+
+  const finishRun = (delayMs?: number) => {
+    running = false;
+    // Files that arrived in the meantime, or that a failed run gave back
+    if (addedQueue.size > 0 || unlinkedQueue.size > 0) scheduleFlush(delayMs);
   };
 
   const flush = async () => {
     if (running || (addedQueue.size === 0 && unlinkedQueue.size === 0)) return;
     running = true;
+    let nextDelayMs: number | undefined;
     const addedFiles = [...addedQueue];
     const unlinkedFiles = [...unlinkedQueue];
     addedQueue.clear();
@@ -1426,12 +1765,13 @@ async function runWatch(args: ParsedArgs): Promise<void> {
     try {
       // 1. Process added files FIRST so moved/renamed files match by contentHash at $0!
       if (addedFiles.length > 0) {
-        await runScan({
+        const isComplete = await runScan({
           ...args,
           command: 'scan',
           files: addedFiles,
           mode: 'batch',
         });
+        if (!isComplete) throw new Error('Not every file could be taken.');
         const state = await loadState();
         for (const added of addedFiles) fileIsBack(state, path.resolve(added));
         await saveState(state);
@@ -1446,8 +1786,9 @@ async function runWatch(args: ParsedArgs): Promise<void> {
           const resolved = path.resolve(unlinkedPath);
           const known = state.knownPaths[resolved];
           if (!known?.assetId) continue;
-          const activeHashPath = state.indexedHashes[known.contentHash]?.localPath;
-          if (activeHashPath && activeHashPath !== resolved) continue; // Moved to a new path!
+          const entry = state.indexedHashes[known.contentHash];
+          const isCopy = entry?.otherPaths?.includes(resolved);
+          if (entry && entry.localPath !== resolved && !isCopy) continue; // Moved to a new path!
 
           const root = findMatchingRoot(resolved, args.roots);
           try {
@@ -1463,16 +1804,46 @@ async function runWatch(args: ParsedArgs): Promise<void> {
             // Confirmed deleted on a mounted root
           }
 
-          isGoneForGood(state, resolved);
           stateChanged = true;
+          if (entry?.otherPaths?.length) {
+            const asset = await loadPlaced(known.contentHash);
+            if (asset && !(await updatePlaces(asset, null, state)).allGone) continue; // Still in another place
+          }
+          isGoneForGood(state, resolved);
           console.log(`[watch] ${path.basename(resolved)} is gone. Its analysis is kept for ${MISSING_HOLD_DAYS} days.`);
         }
         if (stateChanged) await saveState(state);
       }
     } catch (err) {
       console.error('[watch] Sync error:', err);
+      // Nothing is dropped: take the files again, later so a lasting error does not keep the database awake.
+      for (const added of addedFiles) if (await isThere(added)) addedQueue.add(added);
+      for (const unlinked of unlinkedFiles) if (!(await isThere(unlinked))) unlinkedQueue.add(unlinked);
+      nextDelayMs = WATCH_DELAY_MS * 15;
     } finally {
-      running = false;
+      finishRun(nextDelayMs);
+    }
+  };
+
+  /** Tries the files that could not be read again, and says what the index does not have yet. One database query. */
+  const checkAtStart = async () => {
+    running = true;
+    try {
+      const { files, unopened } = await discoverMediaFiles(args.roots);
+      const unfinished = await loadUnfinished(await loadState());
+      const again = files.filter((f) => unfinished.has(f.filePath)).map((f) => f.filePath);
+      if (again.length > 0) {
+        console.log(`[watch] Trying ${again.length} file(s) again that could not be read before.`);
+        await runScan({ ...args, command: 'scan', files: again, mode: 'batch' });
+      }
+      printNotInIndex(files, placesInState(await loadState()));
+      console.log('[watch] `pnpm index:sync` takes files that came while the watcher was off.');
+      printUnopened(unopened);
+    } catch (err) {
+      console.error('[watch] Check at start failed:', err);
+    } finally {
+      finishRun();
+      console.log('[watch] Ready.');
     }
   };
 
@@ -1522,9 +1893,11 @@ async function runWatch(args: ParsedArgs): Promise<void> {
     } catch (err) {
       console.error('[watch] Batch check error:', err);
     } finally {
-      running = false;
+      finishRun();
     }
   }, 5 * 60_000);
+
+  watcher.once('ready', () => void checkAtStart());
 
   // Keep process alive
   await new Promise(() => {});
@@ -1615,7 +1988,7 @@ async function runRecoverBatch(batchName: string): Promise<void> {
       seenItems.push(item);
 
       if (!res.parsed) {
-        assetErrorMap.set(item.assetId, res.error ?? 'Missing batch result');
+        assetErrorMap.set(item.assetId, `no description came back (${plainReason(res.error ?? 'missing in the batch')})`);
         continue;
       }
       totalInput += res.inputTokens;
@@ -1634,14 +2007,10 @@ async function runRecoverBatch(batchName: string): Promise<void> {
         whisperCache,
       );
 
-      const { sceneCount, anyUsable } = await persistScenesForAsset(
-        item,
-        res.parsed.scenes,
-        waveTempDir,
-        whisperWords,
-      );
-      totalScenes += sceneCount;
-      assetUsableMap.set(item.assetId, (assetUsableMap.get(item.assetId) ?? false) || anyUsable);
+      const saved = await persistOrNote(item, assetErrorMap, res.parsed.scenes, waveTempDir, whisperWords);
+      if (!saved) continue;
+      totalScenes += saved.sceneCount;
+      assetUsableMap.set(item.assetId, (assetUsableMap.get(item.assetId) ?? false) || saved.anyUsable);
 
       if ((idx + 1) % 5 === 0 || idx + 1 === entries.length) {
         console.log(
@@ -1650,36 +2019,7 @@ async function runRecoverBatch(batchName: string): Promise<void> {
       }
     }
 
-    const seenAssets = new Set<string>();
-    for (const item of seenItems) {
-      if (seenAssets.has(item.assetId)) continue;
-      seenAssets.add(item.assetId);
-
-      const err = assetErrorMap.get(item.assetId);
-      if (err) {
-        await db
-          .update(assets)
-          .set({ status: 'failed', errorMessage: err, updatedAt: new Date() })
-          .where(eq(assets.id, item.assetId));
-        continue;
-      }
-      const isUsable = assetUsableMap.get(item.assetId) ?? false;
-      const finalStatus = isUsable ? 'indexed' : 'skipped_unusable';
-      await db
-        .update(assets)
-        .set({ status: finalStatus, errorMessage: null, updatedAt: new Date() })
-        .where(eq(assets.id, item.assetId));
-
-      state.indexedHashes[item.contentHash] = { assetId: item.assetId, localPath: item.localPath };
-      const st = await fs.stat(item.localPath);
-      state.knownPaths[item.localPath] = {
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        contentHash: item.contentHash,
-        status: finalStatus,
-        assetId: item.assetId,
-      };
-    }
+    await finishAssets(seenItems, assetUsableMap, assetErrorMap, state);
 
     await saveState(state);
 
@@ -1698,7 +2038,7 @@ async function runRecoverBatch(batchName: string): Promise<void> {
 
     const actualUsd = calculateActualCostUsd(totalInput, totalOutput, totalScenes, 'batch');
     console.log(
-      `[recover-batch done] batch=${batchName} assets=${seenAssets.size} scenes=${totalScenes} inputTokens=${totalInput} outputTokens=${totalOutput} actualUsd=$${actualUsd.toFixed(6)}`,
+      `[recover-batch done] batch=${batchName} assets=${new Set(seenItems.map((i) => i.assetId)).size} scenes=${totalScenes} inputTokens=${totalInput} outputTokens=${totalOutput} actualUsd=$${actualUsd.toFixed(6)}`,
     );
   } finally {
     await removeWaveTempDir(waveTempDir);
@@ -1727,7 +2067,7 @@ async function runTranscribeBackfill(args: ParsedArgs): Promise<void> {
           assets.localPath,
           args.files.map((fp) => path.resolve(fp)),
         )
-      : sql`${assets.mediaType} = 'video' AND ${assets.status} = 'indexed' AND ${
+      : sql`${assets.mediaType} = 'video' AND ${assets.status} IN ('indexed', 'skipped_unusable') AND ${
           args.redo ? sql`${assets.transcriptModel} IS DISTINCT FROM ${model}` : sql`${assets.transcriptWords} IS NULL`
         }`;
   const rows = await db
@@ -1899,12 +2239,13 @@ async function main() {
   activeConfig = await loadLibraryConfig({ cwd: REPO_ROOT });
   activeProfileMarkdown = await loadProfileMarkdown(activeConfig, { cwd: REPO_ROOT });
   const args = parseArgs(process.argv.slice(2));
+  activeRoots = args.roots;
   if (args.command === 'status') {
-    await runStatus(args);
+    if (!(await runStatus(args))) process.exitCode = 1;
   } else if (args.command === 'watch') {
     await runWatch(args);
   } else if (args.command === 'scan' || args.command === 'sync') {
-    await runScan(args);
+    if (!(await runScan(args))) process.exitCode = 1;
   } else if (args.command === 'transcribe-backfill') {
     await runTranscribeBackfill(args);
   } else if (args.command === 'transcribe-restore') {

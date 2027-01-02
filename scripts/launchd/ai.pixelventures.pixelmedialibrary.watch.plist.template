@@ -12,7 +12,6 @@
     <string>run</string>
     <string>index:watch</string>
     <string>--</string>
-    <string>--business-only</string>
     <string>--max-estimated-usd</string>
     <string>25</string>
   </array>

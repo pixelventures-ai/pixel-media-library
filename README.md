@@ -52,15 +52,23 @@ pnpm db:smoke
 ### 4. Preview Cost & Index Media (Strictly Read-Only)
 ```bash
 pnpm index:status --db
-pnpm index:scan --business-only --dry-run --max-estimated-usd 25
-pnpm index:scan --business-only --wave-max-gb 2 --wave-max-items 50 --max-estimated-usd 25
+pnpm index:scan --dry-run --max-estimated-usd 25
+pnpm index:scan --wave-max-gb 2 --wave-max-items 50 --max-estimated-usd 25
 ```
+
+To do a large library in parts, add `--business-only`, `--projects`, `--path-prefix` or `--limit`. Such a run ends with the number of files it did not take, and `pnpm index:status --db` always says how many files on disk are not in the index yet.
 
 Move, rename, or delete files anytime and reconcile for `$0`:
 ```bash
 pnpm index:sync --reconcile-only --dry-run
 pnpm index:sync --reconcile-only
 ```
+
+#### Nothing is left out
+- **A file that cannot be read still gets an entry** with its name, its folder and the reason, so a search finds it. It is tried again on every `scan` and `sync`, and when the watcher starts. If only its description failed, each new try costs what describing it costs.
+- **A file in several places is described once** and keeps every place (`other_paths`). When the main one disappears, another becomes the main one for `$0`.
+- **A folder that cannot be opened** is named at the end, and the command exits with an error.
+- **Kinds this tool does not index** (other file types, folders on the ignore list, links, the second-lens file of a 360 recording) are counted at the end of every run and in `status`.
 
 ### 5. Deploy Remote MCP Server & Connect AI Clients
 Deploy `packages/mcp-server` to Vercel with your `DATABASE_URL`, `GEMINI_API_KEY`, `R2_*`, and `MCP_API_KEY` environment variables, then connect Antigravity / Claude Code:
@@ -79,7 +87,7 @@ If you want programmatic React video rendering (motion graphics, animated word-s
 ## Security & Privacy Guardrails
 - **Original media drives are strictly read-only.** The indexer never writes, moves, renames, or deletes source files.
 - **Keep your R2 keyframe bucket private.** Keyframes are fetched server-side with S3 credentials and returned as MCP image blocks.
-- **Personal folders are excluded by default.** Any path segment listed in `personalPathSegments` (default `["personal"]`) is tagged `collection = "personal"` and omitted from `search_media` unless explicitly requested.
+- **Personal folders are indexed like all others, and left out of a search by default.** Any path segment listed in `personalPathSegments` (default `["personal"]`) is tagged `collection = "personal"` and omitted from `search_media` unless explicitly requested. A file that also has a copy in another folder counts as `business`.
 
 ## Before You Share a Library
 **Pixel Media Library indexes everything you point it at. Who may see what is yours to set up.**

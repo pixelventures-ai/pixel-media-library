@@ -42,7 +42,7 @@ pnpm -r typecheck && pnpm -r test
 pnpm --filter @pixel-media-library/mcp-server build
 pnpm db:migrate && pnpm db:smoke
 pnpm index:status --db
-pnpm index:scan --business-only --dry-run --max-estimated-usd 25
+pnpm index:scan --dry-run --max-estimated-usd 25
 pnpm index:sync --reconcile-only --dry-run
 pnpm export:run
 ```

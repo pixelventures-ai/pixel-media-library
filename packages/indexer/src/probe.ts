@@ -116,6 +116,26 @@ async function readHeadBuffer(filePath: string, maxBytes = 256 * 1024): Promise<
   }
 }
 
+/** What is known about a file that cannot be read: its name, size and date. */
+export function unreadableProbe(file: { filePath: string; size: number; mtimeMs: number }): MediaProbeResult {
+  return {
+    mediaType: getMediaType(file.filePath)!,
+    is360: is360Extension(file.filePath),
+    videoStreams: 0,
+    hasAudio: false,
+    durationSec: null,
+    width: null,
+    height: null,
+    aspectRatio: 'other',
+    fps: null,
+    codec: null,
+    fileSizeBytes: file.size,
+    capturedAt: parseFilenameTimestamp(file.filePath) ?? (file.mtimeMs ? new Date(file.mtimeMs) : null),
+    gpsLat: null,
+    gpsLon: null,
+  };
+}
+
 export async function probeMediaFile(filePath: string): Promise<MediaProbeResult> {
   const mediaType = getMediaType(filePath);
   if (!mediaType) {
