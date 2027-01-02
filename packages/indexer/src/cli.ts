@@ -50,6 +50,7 @@ import {
   wasNotPaid,
   type BatchRequestEntry,
 } from './gemini.js';
+import { CAN_LOCK, takeLock, waitForLock } from './lock.js';
 import { deleteKeyframes, uploadKeyframe } from './r2.js';
 import {
   appendTranscriptBackup,
@@ -1758,6 +1759,12 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
   console.log(`[watch] Starting incremental watcher on: ${args.roots.join(', ')}`);
   console.log('[watch] Zero idle Neon polling enabled (tracks adds, moves, and deletes).');
 
+  /** The watcher takes turns with runs by hand: it waits for them, however long they take, and then goes on. */
+  const takeTurn = () =>
+    waitForLock(resolveStatePath(activeConfig), 'watch', (heldBy) =>
+      console.log(`[watch] ${atWork(heldBy)} The watcher goes on when it has finished.`),
+    );
+
   const addedQueue = new Set<string>();
   const unlinkedQueue = new Set<string>();
   let debounceTimer: NodeJS.Timeout | null = null;
@@ -1780,12 +1787,17 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
     if (running || (addedQueue.size === 0 && unlinkedQueue.size === 0)) return;
     running = true;
     let nextDelayMs: number | undefined;
-    const addedFiles = takenByScan([...addedQueue], args.roots, activeConfig.ignoreDirNames);
-    const unlinkedFiles = [...unlinkedQueue];
-    addedQueue.clear();
-    unlinkedQueue.clear();
+    let addedFiles: string[] = [];
+    let unlinkedFiles: string[] = [];
+    let release = () => {};
 
     try {
+      release = await takeTurn();
+      addedFiles = takenByScan([...addedQueue], args.roots, activeConfig.ignoreDirNames);
+      unlinkedFiles = [...unlinkedQueue];
+      addedQueue.clear();
+      unlinkedQueue.clear();
+
       // 1. Process added files FIRST so moved/renamed files match by contentHash at $0!
       if (addedFiles.length > 0) {
         const isComplete = await runScan({
@@ -1844,6 +1856,7 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
       for (const unlinked of unlinkedFiles) if (!(await isThere(unlinked))) unlinkedQueue.add(unlinked);
       nextDelayMs = WATCH_DELAY_MS * 15;
     } finally {
+      release();
       finishRun(nextDelayMs);
     }
   };
@@ -1851,7 +1864,9 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
   /** Tries the files that could not be read again, and says what the index does not have yet. One database query. */
   const checkAtStart = async () => {
     running = true;
+    let release = () => {};
     try {
+      release = await takeTurn();
       const { files, unopened } = await discoverMediaFiles(args.roots, activeConfig.ignoreDirNames);
       const state = await loadState();
       const unfinished = await loadUnfinished(state);
@@ -1869,6 +1884,7 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
     } catch (err) {
       console.error('[watch] Check at start failed:', err);
     } finally {
+      release();
       finishRun();
       console.log('[watch] Ready.');
     }
@@ -1921,10 +1937,12 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
   // Poll Gemini Batch API (NOT Neon!) every 5 min ONLY if local activeBatches is non-empty
   setInterval(async () => {
     if (running) return;
-    const state = await loadState();
-    if (state.activeBatches.length === 0) return;
+    if ((await loadState()).activeBatches.length === 0 || running) return;
     running = true;
+    let release = () => {};
     try {
+      release = await takeTurn();
+      const state = await loadState(); // Another run may have finished them in the meantime
       for (const active of [...state.activeBatches]) {
         const job = await getGeminiBatchStatus(active.geminiBatchName);
         if (isTerminalBatchState(String(job.state))) {
@@ -1934,6 +1952,7 @@ async function runWatch(watchArgs: ParsedArgs): Promise<void> {
     } catch (err) {
       console.error('[watch] Batch check error:', err);
     } finally {
+      release();
       finishRun();
     }
   }, 5 * 60_000);
@@ -2276,6 +2295,11 @@ async function runTranscribeRestore(backupFile: string, dryRun: boolean): Promis
   console.log('[restore] Done.');
 }
 
+/** Every command that changes the index or the local notes, but not `watch`, which takes a turn for each piece of work. */
+const WRITING_COMMANDS = ['scan', 'sync', 'transcribe-backfill', 'transcribe-restore', 'recover-batch'];
+
+const atWork = (heldBy: string) => `Another run is at work on this library: ${heldBy}.`;
+
 async function main() {
   activeConfig = await loadLibraryConfig({ cwd: REPO_ROOT });
   activeProfileMarkdown = await loadProfileMarkdown(activeConfig, { cwd: REPO_ROOT });
@@ -2283,6 +2307,19 @@ async function main() {
   activeRoots = args.roots;
   if (args.dryRun && ['watch', 'recover-batch'].includes(args.command)) {
     throw new Error(`${args.command} has no preview, so nothing was done.`);
+  }
+  const isWriting = WRITING_COMMANDS.includes(args.command) && !args.dryRun;
+  if (!CAN_LOCK && (isWriting || args.command === 'watch')) {
+    console.warn('[warn] Two runs at once are only kept apart on macOS. Make sure that no other run is going.');
+  }
+  if (isWriting) {
+    // Kept until the process ends
+    const lock = await takeLock(resolveStatePath(activeConfig), args.command);
+    if ('heldBy' in lock) {
+      console.error(`${atWork(lock.heldBy)} Nothing was done. Start this again when it has finished.`);
+      process.exitCode = 1;
+      return;
+    }
   }
   if (args.command === 'status') {
     if (!(await runStatus(args))) process.exitCode = 1;

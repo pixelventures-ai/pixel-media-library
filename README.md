@@ -58,6 +58,8 @@ pnpm index:scan --wave-max-gb 2 --wave-max-items 50 --max-estimated-usd 25
 
 With `--dry-run`, `scan` and `sync` only read. They call no paid service, upload nothing, and leave the database, the local notes and any unfinished batch as they are.
 
+One run at a time works on a library. A second one says which run is at work and since when, and ends without doing anything. The watcher waits and goes on afterwards. Previews, `status` and searches always work. Two runs are only kept apart on macOS.
+
 To do a large library in parts, add `--business-only`, `--projects`, `--path-prefix` or `--limit`. Such a run ends with the number of files it did not take, and `pnpm index:status --db` always says how many files on disk are not in the index yet.
 
 Move, rename, or delete files anytime and reconcile for `$0`:

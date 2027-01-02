@@ -256,6 +256,20 @@ export class World {
     return out;
   }
 
+  /** Everything a command may change: the local notes, the index, the paid orders and what was sent. */
+  async everything() {
+    const notes = path.join(this.dir, 'state.json');
+    const rows = async (table: string) => (await this.db.pg.query(`SELECT * FROM ${table} ORDER BY id`)).rows;
+    return {
+      notes: await fs.readFile(notes, 'utf8'),
+      savedAt: (await fs.stat(notes)).mtimeMs,
+      requests: [...this.cloud.requests],
+      assets: await rows('assets'),
+      scenes: await rows('scenes'),
+      batches: await rows('batch_jobs'),
+    };
+  }
+
   /** File names that a search returns, best first. */
   async find(query: string): Promise<string[]> {
     const queryEmbedding = Array.from({ length: 1536 }, (_, i) => (i === 0 ? 1 : 0));
