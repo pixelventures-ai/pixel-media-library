@@ -12,6 +12,7 @@ export interface SearchMediaQueryParams {
   unusedOnPlatform?: string;
   dateFrom?: string;
   dateTo?: string;
+  /** False leaves out scenes marked unusable and files that could not be read. Default true. */
   includeUnusable?: boolean;
   limit?: number;
 }
@@ -20,6 +21,8 @@ export interface SearchMediaRow {
   scene_id: string;
   asset_id: string;
   local_path: string;
+  /** Every further place of the same file. */
+  other_paths: string[];
   filename: string;
   project_folder: string;
   collection: 'business' | 'personal';
@@ -37,6 +40,7 @@ export interface SearchMediaRow {
   tags: string[];
   visual_score: number;
   hook_score: number;
+  is_usable: boolean;
   times_published: number;
   rrf_score: number;
 }
@@ -46,6 +50,9 @@ export interface SearchMediaRow {
  * halfvec(1536) visual_embedding, and weighted Postgres full-text search.
  * Runs `SET LOCAL hnsw.iterative_scan = relaxed_order` inside the same HTTP transaction
  * so metadata filters never starve top-K results and Neon keeps zero idle connections.
+ *
+ * A file that could not be read has an entry without vectors. When the query is in its name or folder, its
+ * full-text rank also counts for the two vector lists, or described files would always push it out.
  */
 export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<SearchMediaRow[]> {
   const sql = getSql();
@@ -61,20 +68,26 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
   const unusedOnPlatform = params.unusedOnPlatform?.trim() || null;
   const dateFrom = params.dateFrom?.trim() || null;
   const dateTo = params.dateTo?.trim() || null;
-  const includeUnusable = params.includeUnusable ?? false;
+  const includeUnusable = params.includeUnusable ?? true;
 
   const results = await sql.transaction([
     sql`SET LOCAL hnsw.iterative_scan = relaxed_order`,
     sql`
       WITH filtered AS (
-        SELECT s.id
+        SELECT s.id, s.text_embedding IS NULL AND s.visual_embedding IS NULL AS words_only
         FROM scenes s
         INNER JOIN assets a ON a.id = s.asset_id
-        WHERE a.status = 'indexed'
-          AND (${includeUnusable}::boolean = true OR s.is_usable = true)
+        WHERE (${includeUnusable}::boolean = true OR s.is_usable = true)
           AND (${mediaType}::text = 'all' OR a.media_type::text = ${mediaType}::text)
           AND (${collection}::text = 'all' OR a.collection::text = ${collection}::text)
-          AND (${projectFolder}::text IS NULL OR a.project_folder ILIKE '%' || ${projectFolder}::text || '%')
+          AND (
+            ${projectFolder}::text IS NULL
+            OR a.project_folder ILIKE '%' || ${projectFolder}::text || '%'
+            OR EXISTS (
+              SELECT 1 FROM unnest(a.other_paths) AS place
+              WHERE regexp_replace(replace(place, a.media_root, ''), '/[^/]*$', '') ILIKE '%' || ${projectFolder}::text || '%'
+            )
+          )
           AND (${aspectRatio}::text IS NULL OR a.aspect_ratio = ${aspectRatio}::text)
           AND s.visual_score >= ${minVisualScore}::smallint
           AND (${minHookScore}::smallint IS NULL OR s.hook_score >= ${minHookScore}::smallint)
@@ -123,6 +136,10 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
         INNER JOIN filtered f ON f.id = s.id
         WHERE a.project_folder ILIKE '%' || ${params.query} || '%'
            OR a.relative_path ILIKE '%' || ${params.query} || '%'
+           OR EXISTS (
+             SELECT 1 FROM unnest(a.other_paths) AS place
+             WHERE replace(place, a.media_root, '') ILIKE '%' || ${params.query} || '%'
+           )
       ),
       rrf AS (
         SELECT
@@ -130,7 +147,7 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
           (
             COALESCE(1.0 / (60.0 + tv.rnk), 0.0) * 1.2 +
             COALESCE(1.0 / (60.0 + vv.rnk), 0.0) * 1.0 +
-            COALESCE(1.0 / (60.0 + fr.rnk), 0.0) * 1.1 +
+            COALESCE(1.0 / (60.0 + fr.rnk), 0.0) * CASE WHEN f.words_only AND fb.id IS NOT NULL THEN 3.3 ELSE 1.1 END +
             COALESCE(fb.bonus * 0.008, 0.0)
           )::float8 AS score
         FROM filtered f
@@ -151,6 +168,7 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
         s.id AS scene_id,
         a.id AS asset_id,
         a.local_path,
+        a.other_paths,
         a.filename,
         a.project_folder,
         a.collection,
@@ -168,6 +186,7 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
         s.tags,
         s.visual_score,
         s.hook_score,
+        s.is_usable,
         COALESCE(pc.cnt, 0) AS times_published,
         ROUND(r.score::numeric, 5)::float8 AS rrf_score
       FROM rrf r

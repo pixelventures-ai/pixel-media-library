@@ -120,7 +120,7 @@ export function createMediaLibraryMcpServer(): McpServer {
 
   server.tool(
     'search_media',
-    'Hybrid semantic + visual + keyword search over the Pixel Media Library. Excludes personal-tagged media by default unless collection="personal" or "all". Returns compact rows (<8 KB) with read-only local_path, timestamps, scores, and tags.',
+    'Hybrid semantic + visual + keyword search over the Pixel Media Library. Excludes personal-tagged media by default unless collection="personal" or "all". Returns compact rows (<8 KB) with read-only local_path, other_paths (further places of the same file), timestamps, scores, and tags. Unusable shots and files that could not be read are included with is_usable=false; pass include_unusable=false to leave them out.',
     SearchMediaInputSchema.shape,
     async (args) => {
       const parsed = SearchMediaInputSchema.parse(args);
@@ -145,6 +145,7 @@ export function createMediaLibraryMcpServer(): McpServer {
         scene_id: r.scene_id,
         asset_id: r.asset_id,
         local_path: r.local_path,
+        other_paths: r.other_paths,
         filename: r.filename,
         project_folder: r.project_folder,
         collection: r.collection,
@@ -162,6 +163,7 @@ export function createMediaLibraryMcpServer(): McpServer {
         tags: (r.tags ?? []).slice(0, 8),
         visual_score: r.visual_score,
         hook_score: r.hook_score,
+        is_usable: r.is_usable,
         times_published: r.times_published,
         score: r.rrf_score,
       }));
@@ -212,7 +214,8 @@ export function createMediaLibraryMcpServer(): McpServer {
       const fetched = await Promise.all(
         rows.map(async (r) => ({
           row: r,
-          b64: await fetchKeyframeBase64(r.keyframeR2Key),
+          // A file that could not be read has an entry without a picture.
+          b64: r.keyframeR2Key ? await fetchKeyframeBase64(r.keyframeR2Key) : null,
         })),
       );
 
@@ -223,8 +226,9 @@ export function createMediaLibraryMcpServer(): McpServer {
       for (const { row, b64 } of fetched) {
         content.push({
           type: 'text',
-          text: `${row.filename} (${row.projectFolder}, ${row.collection}) [${row.startSec.toFixed(1)}s–${row.endSec.toFixed(1)}s] visual=${row.visualScore} hook=${row.hookScore} scene_id=${row.sceneId}\n${row.summary}\npath: ${row.localPath}`,
+          text: `${row.filename} (${row.projectFolder}, ${row.collection}) [${row.startSec.toFixed(1)}s–${row.endSec.toFixed(1)}s] visual=${row.visualScore} hook=${row.hookScore} scene_id=${row.sceneId}\n${row.summary}\npath: ${row.localPath}${b64 === null ? '\n(no preview picture)' : ''}`,
         });
+        if (b64 === null) continue;
         content.push({
           type: 'image',
           data: b64,
@@ -280,6 +284,7 @@ export function createMediaLibraryMcpServer(): McpServer {
               asset: {
                 asset_id: asset.id,
                 local_path: asset.localPath,
+                other_paths: asset.otherPaths,
                 relative_path: asset.relativePath,
                 project_folder: asset.projectFolder,
                 collection: asset.collection,
@@ -297,6 +302,7 @@ export function createMediaLibraryMcpServer(): McpServer {
                 gps_lat: asset.gpsLat,
                 gps_lon: asset.gpsLon,
                 status: asset.status,
+                error_message: asset.errorMessage,
                 transcript_model: asset.transcriptModel,
                 has_word_timestamps: Boolean(asset.transcriptWords && asset.transcriptWords.length > 0),
                 transcript_word_count: asset.transcriptWords?.length ?? 0,
@@ -461,17 +467,16 @@ export function createMediaLibraryMcpServer(): McpServer {
           COUNT(*) FILTER (WHERE is_360 = true)::int AS media_360,
           COUNT(*) FILTER (WHERE collection = 'business')::int AS business_assets,
           COUNT(*) FILTER (WHERE collection = 'personal')::int AS personal_assets,
+          COUNT(*) FILTER (WHERE status = 'failed')::int AS could_not_be_read,
           ROUND((COALESCE(SUM(duration_sec) FILTER (WHERE media_type = 'video'), 0) / 3600.0)::numeric, 3)::float8 AS total_hours
         FROM assets
-        WHERE status = 'indexed'
-          AND (${include_personal}::boolean = true OR collection = 'business')
+        WHERE ${include_personal}::boolean = true OR collection = 'business'
       `;
 
       const folders = await neonSql`
         SELECT project_folder, collection::text, COUNT(*)::int AS count
         FROM assets
-        WHERE status = 'indexed'
-          AND (${include_personal}::boolean = true OR collection = 'business')
+        WHERE ${include_personal}::boolean = true OR collection = 'business'
         GROUP BY project_folder, collection
         ORDER BY count DESC
         LIMIT 12
@@ -482,8 +487,7 @@ export function createMediaLibraryMcpServer(): McpServer {
         FROM scenes s
         INNER JOIN assets a ON a.id = s.asset_id,
              unnest(s.tags) AS tag
-        WHERE a.status = 'indexed'
-          AND (${include_personal}::boolean = true OR a.collection = 'business')
+        WHERE ${include_personal}::boolean = true OR a.collection = 'business'
         GROUP BY tag
         ORDER BY count DESC
         LIMIT 15
@@ -493,8 +497,7 @@ export function createMediaLibraryMcpServer(): McpServer {
         SELECT s.id AS scene_id, a.filename, a.project_folder, s.hook_score, s.visual_score, LEFT(s.summary, 100) AS summary
         FROM scenes s
         INNER JOIN assets a ON a.id = s.asset_id
-        WHERE a.status = 'indexed'
-          AND s.is_usable = true
+        WHERE s.is_usable = true
           AND (${include_personal}::boolean = true OR a.collection = 'business')
           AND NOT EXISTS (SELECT 1 FROM publish_log pl WHERE pl.scene_id = s.id)
         ORDER BY s.hook_score DESC, s.visual_score DESC

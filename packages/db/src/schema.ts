@@ -66,6 +66,8 @@ export const assets = pgTable(
     projectFolder: text('project_folder').notNull(),
     collection: collectionEnum('collection').notNull().default('business'),
     filename: text('filename').notNull(),
+    /** Every further place of the same content. `local_path` is the main one. */
+    otherPaths: text('other_paths').array().notNull().default(sql`'{}'::text[]`),
     mediaType: mediaTypeEnum('media_type').notNull(),
     is360: boolean('is_360').notNull().default(false),
     capturedAt: timestamp('captured_at', { withTimezone: true }),

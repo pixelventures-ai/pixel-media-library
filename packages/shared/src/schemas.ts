@@ -105,7 +105,7 @@ export const SearchMediaInputSchema = z.object({
   unused_on_platform: EditPlanPlatformSchema.optional(),
   date_from: z.string().optional(),
   date_to: z.string().optional(),
-  include_unusable: z.boolean().default(false),
+  include_unusable: z.boolean().default(true),
   limit: z.number().int().min(1).max(25).default(12),
 });
 

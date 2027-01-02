@@ -4,14 +4,15 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "scripts": {
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "node --version",
+    "test": "node --import tsx --test src/*.test.ts",
     "generate": "drizzle-kit generate",
     "migrate": "node --import tsx src/migrate.ts",
     "smoke": "node --import tsx src/smoke.ts"
@@ -23,6 +24,8 @@
     "drizzle-orm": "^0.44.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "@electric-sql/pglite-pgvector": "0.2.0",
     "@types/node": "^22.15.0",
     "drizzle-kit": "^0.31.0",
     "tsx": "^4.19.0",
