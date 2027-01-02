@@ -63,7 +63,7 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
   const collection = params.collection ?? 'business';
   const projectFolder = params.projectFolder?.trim() || null;
   const aspectRatio = params.aspectRatio?.trim() || null;
-  const minVisualScore = params.minVisualScore ?? 5;
+  const minVisualScore = params.minVisualScore ?? 1;
   const minHookScore = params.minHookScore ?? null;
   const unusedOnPlatform = params.unusedOnPlatform?.trim() || null;
   const dateFrom = params.dateFrom?.trim() || null;

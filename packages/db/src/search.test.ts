@@ -81,6 +81,12 @@ describe('search leaves nothing out', () => {
     );
   });
 
+  it('does not hide a file because of its low visual score, unless the caller asks for a minimum', async () => {
+    await addFile('Pier/lens-cap.jpg', { status: 'skipped_unusable' }, { isUsable: false, visualScore: 1 });
+    assert.deepEqual(await names({}), ['lens-cap.jpg']);
+    assert.deepEqual(await names({ minVisualScore: 5 }), []);
+  });
+
   it('leaves unusable files out only when the caller asks for that', async () => {
     await addFile('Pier/blurry.jpg', { status: 'skipped_unusable' }, { isUsable: false });
     await addFile('Pier/sharp.jpg');

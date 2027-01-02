@@ -100,7 +100,7 @@ export const SearchMediaInputSchema = z.object({
   collection: z.enum(['business', 'personal', 'all']).default('business'),
   project_folder: z.string().max(200).optional(),
   aspect_ratio: z.enum(['16:9', '9:16', '3:2', '2:3', '4:5', '3:4', '4:3', '1:1', '360', 'other']).optional(),
-  min_visual_score: z.number().int().min(1).max(10).default(5),
+  min_visual_score: z.number().int().min(1).max(10).default(1),
   min_hook_score: z.number().int().min(1).max(10).optional(),
   unused_on_platform: EditPlanPlatformSchema.optional(),
   date_from: z.string().optional(),
