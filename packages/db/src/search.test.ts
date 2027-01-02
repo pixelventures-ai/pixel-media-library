@@ -147,6 +147,21 @@ describe('the name of a file', () => {
   });
 });
 
+describe('the kind of media', () => {
+  it('can be 360, for photos and videos alike, and is everything when nobody asks', async () => {
+    await addFile('Pier/flat.jpg');
+    await addFile('Pier/flat.mp4', { mediaType: 'video' });
+    await addFile('Pier/round.insp', { is360: true });
+    await addFile('Pier/round.insv', { is360: true, mediaType: 'video' });
+    const kind = async (mediaType?: 'all' | 'video' | 'photo' | '360') => (await names({ mediaType })).sort();
+    assert.deepEqual(await kind('360'), ['round.insp', 'round.insv']);
+    assert.deepEqual(await kind('photo'), ['flat.jpg', 'round.insp']);
+    assert.deepEqual(await kind('video'), ['flat.mp4', 'round.insv']);
+    assert.equal((await kind('all')).length, 4);
+    assert.equal((await kind()).length, 4);
+  });
+});
+
 describe('a file that is in several places', () => {
   const otherPaths = ['/media/Website/Hero/front.jpg', '/backup/Old Jobs/IMG_1.jpg'];
 

@@ -3,7 +3,8 @@ import { getSql, toHalfvecLiteral } from './client.js';
 export interface SearchMediaQueryParams {
   query: string;
   queryEmbedding: number[];
-  mediaType?: 'all' | 'video' | 'photo';
+  /** '360' is every 360 photo and video. Default 'all'. */
+  mediaType?: 'all' | 'video' | 'photo' | '360';
   collection?: 'business' | 'personal' | 'all';
   projectFolder?: string;
   aspectRatio?: string;
@@ -82,7 +83,7 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
         FROM scenes s
         INNER JOIN assets a ON a.id = s.asset_id
         WHERE (${includeUnusable}::boolean = true OR s.is_usable = true)
-          AND (${mediaType}::text = 'all' OR a.media_type::text = ${mediaType}::text)
+          AND (${mediaType}::text = 'all' OR a.media_type::text = ${mediaType}::text OR (${mediaType}::text = '360' AND a.is_360))
           AND (${collection}::text = 'all' OR a.collection::text = ${collection}::text)
           AND (
             ${projectFolder}::text IS NULL
