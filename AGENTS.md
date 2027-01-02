@@ -40,6 +40,7 @@ Open-source (MIT) AI media indexing, hybrid vector search, remote MCP server, an
 ```bash
 pnpm -r typecheck && pnpm -r test
 pnpm --filter @pixel-media-library/mcp-server build
+vercel deploy --prod   # Only from a fresh clone with .vercel/project.json copied in: from a working folder the upload can include gitignored files such as local/
 pnpm db:migrate && pnpm db:smoke
 pnpm index:status --db
 pnpm index:scan --dry-run --max-estimated-usd 25

@@ -63,6 +63,19 @@ describe('kinds of files', () => {
 });
 
 describe('small previews that a camera saves', () => {
+  it('are left out when the original is elsewhere on the drive, if the name has the date and time', async () => {
+    const taken1 = ['Trip/day 1/VID_20260117_142834_00_045.insv', 'Trip/DJI_20260828140857_0111_D.MP4', 'Trip/DJI_0001.MP4'];
+    await make(
+      ...taken1,
+      'Camera/LRV/LRV_20260117_142834_01_045.lrv',
+      'Camera/DJI_20260828140857_0111_D.LRF',
+      'Camera/DJI_0001.LRF', // Cameras use this name again and again, so it may be another recording
+      'Camera/LRV/LRV_20260117_142834_01_046.lrv', // Another part, whose original is nowhere
+    );
+    assert.deepEqual(await taken(), [...taken1, 'Camera/DJI_0001.LRF', 'Camera/LRV/LRV_20260117_142834_01_046.lrv'].sort());
+    assert.equal((await leftOut())['small preview of an original elsewhere on the drive'], 2);
+  });
+
   it('are left out next to their original, whatever the camera calls it', async () => {
     const originals = ['DJI_0001.MP4', 'GX010123.MP4', 'GH020124.MP4', 'IMG_7.CR2', 'VID_20260117_142834_00_045.insv'];
     await make(

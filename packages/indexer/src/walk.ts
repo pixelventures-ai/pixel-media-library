@@ -36,6 +36,7 @@ export interface DiscoveryResult {
 const PHOTO_LIBRARY = /\.(photoslibrary|photolibrary|aplibrary|migratedphotolibrary|migratedaplibrary)$/i;
 const FILM_LIBRARY = /\.(fcpbundle|fcpcache|imovielibrary)$/i;
 const MADE_BY_FILM_LIBRARY = new Set(['Render Files', 'Transcoded Media', 'Analysis Files']);
+const DATED_NAME = /\d{8}_?\d{6}/;
 
 /**
  * The rules for which photos and videos are originals. The scan and the watcher both ask here, and the Mac app
@@ -46,6 +47,8 @@ export class MediaRules {
   /** Folders that are there but could not be opened. The walk reports them. */
   private closed: string[] = [];
   private libraries = new Map<string, Set<string>>();
+  /** Names with a date and time in them, with their kind. Read once, and only when a preview asks. */
+  private dated: Set<string> | null = null;
 
   constructor(private roots: string[]) {}
 
@@ -58,6 +61,7 @@ export class MediaRules {
     const primary = getInsta360PrimarySiblingName(name);
     if (primary && this.list(dir).includes(primary)) return 'second lens of a 360 recording (_10_)';
     if (this.isPreviewOfOriginal(dir, name)) return 'small preview next to its original';
+    if (isCameraPreview(name) && this.hasOriginalElsewhere(name)) return 'small preview of an original elsewhere on the drive';
     return null;
   }
 
@@ -100,6 +104,14 @@ export class MediaRules {
           previewOriginalStems(other).includes(path.parse(name).name.toLowerCase()),
       )
     );
+  }
+
+  /** A name with the date and time in it means the same recording wherever it is. Others, like `DJI_0001`, come back. */
+  private hasOriginalElsewhere(name: string): boolean {
+    if (!DATED_NAME.test(name)) return false;
+    this.dated ??= new Set(this.roots.flatMap(datedOriginals));
+    const kinds: MediaType[] = getMediaType(name) === 'photo' ? ['photo', 'video'] : ['video'];
+    return previewOriginalStems(name).some((stem) => kinds.some((kind) => this.dated!.has(`${kind} ${stem}`)));
   }
 
   private libraryCopy(filePath: string): string | null {
@@ -156,6 +168,20 @@ export class MediaRules {
     this.libraries.set(library, versions);
     return versions;
   }
+}
+
+function datedOriginals(folder: string): string[] {
+  let entries;
+  try {
+    entries = readdirSync(folder, { withFileTypes: true });
+  } catch {
+    return []; // The walk reports a folder that cannot be opened
+  }
+  return entries.flatMap((entry) => {
+    if (entry.isDirectory()) return shouldIgnoreDir(entry.name) ? [] : datedOriginals(path.join(folder, entry.name));
+    if (!entry.isFile() || !DATED_NAME.test(entry.name) || shouldIgnoreFile(entry.name) || isCameraPreview(entry.name)) return [];
+    return [`${getMediaType(entry.name)} ${path.parse(entry.name).name.toLowerCase()}`];
+  });
 }
 
 function foldersBetween(root: string, filePath: string): string[] {
