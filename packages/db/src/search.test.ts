@@ -7,6 +7,8 @@ import { startTestDb, useTestDb, type TestDb } from './testing.js';
 
 const vec = Array.from({ length: 1536 }, (_, i) => (i === 0 ? 1 : 0));
 
+const farVec = Array.from({ length: 1536 }, (_, i) => (i === 1 ? 1 : 0));
+
 let db: TestDb;
 before(async () => {
   db = await startTestDb();
@@ -114,6 +116,34 @@ describe('search leaves nothing out', () => {
     assert.ok((await names({ query: 'Oak Street' })).includes('IMG_1234.JPG'));
     assert.deepEqual(await names({ query: 'anything', projectFolder: 'oak' }), []);
     assert.deepEqual(await names({ query: 'IMG_1234', projectFolder: 'oak' }), ['IMG_1234.JPG']);
+  });
+});
+
+describe('the name of a file', () => {
+  const recording = 'VID_20260117_142834_00_045.insv';
+  beforeEach(async () => {
+    for (let i = 0; i < 40; i++) await addFile(`Pier/described-${i}.jpg`);
+    await addFile(`Pier/${recording}`, { otherPaths: ['/backup/Trip to the sea.insv'] }, { textEmbedding: farVec, visualEmbedding: farVec });
+  });
+
+  it('puts that file first, with or without its ending, and under the name of a copy', async () => {
+    for (const query of [recording, 'vid_20260117_142834_00_045', 'Trip to the sea', 'trip to the sea.insv']) {
+      assert.equal((await names({ query }))[0], recording, query);
+    }
+  });
+
+  it('finds a 360 recording by the name of its second lens', async () => {
+    assert.equal((await names({ query: 'VID_20260117_142834_10_045.insv' }))[0], recording);
+    assert.equal((await names({ query: 'VID_20260117_142834_10_045' }))[0], recording);
+  });
+
+  it('still finds a second lens that is there alone', async () => {
+    await addFile('Pier/VID_20260202_101010_10_007.insv', {}, { textEmbedding: farVec, visualEmbedding: farVec });
+    assert.equal((await names({ query: 'VID_20260202_101010_10_007' }))[0], 'VID_20260202_101010_10_007.insv');
+  });
+
+  it('does not change a search whose words are only a part of a name', async () => {
+    assert.match((await names({ query: 'sea' }))[0]!, /^described/);
   });
 });
 

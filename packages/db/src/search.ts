@@ -53,9 +53,13 @@ export interface SearchMediaRow {
  *
  * A file that could not be read has an entry without vectors. When the query is in its name or folder, its
  * full-text rank also counts for the two vector lists, or described files would always push it out.
+ *
+ * When the query is the whole name of a file, with or without its ending, that file comes first. The second lens
+ * of a 360 recording (`_10_`) is not indexed next to the first (`_00_`), so its name finds the first.
  */
 export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<SearchMediaRow[]> {
   const sql = getSql();
+  const firstLens = params.query.replace(/(\d{8}_\d{6})_10_(\d+)/g, '$1_00_$2');
   const vecLiteral = toHalfvecLiteral(params.queryEmbedding);
   const limit = Math.min(25, Math.max(1, params.limit ?? 12));
   const candidateK = Math.max(50, limit * 4);
@@ -130,12 +134,17 @@ export async function searchMediaRrf(params: SearchMediaQueryParams): Promise<Se
         LIMIT ${candidateK}
       ),
       folder_boost AS (
-        SELECT s.id, 1 AS bonus
+        SELECT s.id, CASE WHEN EXISTS (
+          SELECT 1 FROM unnest(a.other_paths || a.filename) AS place
+          WHERE lower(regexp_replace(place, '^.*/', '')) IN (lower(${params.query}), lower(${firstLens}))
+             OR lower(regexp_replace(place, '^.*/|[.][^./]+$', '', 'g')) IN (lower(${params.query}), lower(${firstLens}))
+        ) THEN 10 ELSE 1 END AS bonus
         FROM scenes s
         INNER JOIN assets a ON a.id = s.asset_id
         INNER JOIN filtered f ON f.id = s.id
         WHERE a.project_folder ILIKE '%' || ${params.query} || '%'
            OR a.relative_path ILIKE '%' || ${params.query} || '%'
+           OR a.relative_path ILIKE '%' || ${firstLens} || '%'
            OR EXISTS (
              SELECT 1 FROM unnest(a.other_paths) AS place
              WHERE replace(place, a.media_root, '') ILIKE '%' || ${params.query} || '%'
