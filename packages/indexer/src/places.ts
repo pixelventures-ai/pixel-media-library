@@ -47,9 +47,21 @@ export async function arrangePlaces(
   return { main: main!, others, allGone: left.length === 0 };
 }
 
+const UNREADABLE = 'unreadable-';
+
+/** True when something else was saved at a path since. A file that just cannot be read right now does not count. */
+export function holdsOther(
+  knownPaths: Record<string, { contentHash: string }>,
+  filePath: string,
+  contentHash: string,
+): boolean {
+  const now = knownPaths[filePath]?.contentHash;
+  return now !== undefined && now !== contentHash && !now.startsWith(UNREADABLE);
+}
+
 /** Stands in for the content hash of a file whose content cannot be read, or that has none. */
 export function unreadableKey(filePath: string): string {
-  return `unreadable-${crypto.createHash('sha256').update(filePath).digest('hex')}`;
+  return `${UNREADABLE}${crypto.createHash('sha256').update(filePath).digest('hex')}`;
 }
 
 /** The reason a file could not be read, in one short line for people. */

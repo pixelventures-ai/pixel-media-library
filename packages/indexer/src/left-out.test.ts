@@ -93,14 +93,17 @@ describe('nothing is left out without saying so', () => {
   });
 
   it('says which kinds of files and folders it does not index', async () => {
-    await w.write('Pier/film.avi', 'x');
-    await w.write('Pier/LRV/small.mp4', 'x');
-    await w.write('Pier/.hidden/b.jpg', 'x');
+    await w.write('Pier/notes.pdf', 'x');
+    await w.write('Pier/.git/b.jpg', 'x');
+    await w.write('Pier/Scratch/d.jpg', 'x');
+    await w.write('Pier/Scratch/e.mp4', 'x');
+    await fs.writeFile(path.join(w.dir, 'config.json'), JSON.stringify({ ignoreDirNames: ['Scratch'] }));
     await fs.symlink(path.join(w.root, 'Pier/b.jpg'), path.join(w.root, 'Pier/link.jpg'));
-    const out = await w.sync();
-    assert.match(out, /Not indexed by this tool: .*1 \.avi/);
-    assert.match(out, /1 folder "LRV"/);
-    assert.match(out, /1 folder "\.hidden"/);
-    assert.match(out, /1 link/);
+    for (const out of [await w.sync(), (await w.run('status')).out]) {
+      assert.match(out, /Not indexed by this tool: .*1 \.pdf/);
+      assert.match(out, /1 folder "\.git"/);
+      assert.match(out, /1 link/);
+      assert.match(out, /Left out by your ignoreDirNames: 1 photo\(s\), 1 video\(s\) in "Scratch"/);
+    }
   });
 });

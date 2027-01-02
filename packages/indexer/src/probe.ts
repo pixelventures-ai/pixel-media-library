@@ -136,6 +136,18 @@ export function unreadableProbe(file: { filePath: string; size: number; mtimeMs:
   };
 }
 
+/** A recording from a browser or a broken-off one does not say how long it is. Its last picture does. */
+async function measureDuration(filePath: string): Promise<number | null> {
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    ['-v', 'quiet', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', filePath],
+    { maxBuffer: 256 * 1024 * 1024 },
+  );
+  let last = 0;
+  for (const line of stdout.split('\n')) last = Math.max(last, Number.parseFloat(line) || 0);
+  return last > 0 ? last : null;
+}
+
 export async function probeMediaFile(filePath: string): Promise<MediaProbeResult> {
   const mediaType = getMediaType(filePath);
   if (!mediaType) {
@@ -171,7 +183,11 @@ export async function probeMediaFile(filePath: string): Promise<MediaProbeResult
         vStreams[0]?.width === vStreams[0]?.height &&
         vStreams[1]?.width === vStreams[1]?.height);
 
-    const durationRaw = data.format?.duration ? Number(data.format.duration) : null;
+    const durationRaw = data.format?.duration
+      ? Number(data.format.duration)
+      : vStreams.length > 0
+        ? await measureDuration(filePath)
+        : null;
     const durationSec = durationRaw && Number.isFinite(durationRaw) ? Number(durationRaw.toFixed(3)) : null;
 
     const creationTag =
@@ -238,14 +254,16 @@ export async function probeMediaFile(filePath: string): Promise<MediaProbeResult
   }
 
   if (!width || !height) {
-    if (rawPhoto) {
+    // FFmpeg gives the size of one tile for these, not of the picture.
+    const isTiled = /\.(heic|heif|avif)$/i.test(filePath);
+    if (rawPhoto || isTiled) {
       try {
         const { stdout } = await execFileAsync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', filePath]);
         const wm = stdout.match(/pixelWidth:\s*(\d+)/);
         const hm = stdout.match(/pixelHeight:\s*(\d+)/);
         if (wm?.[1]) width = Number(wm[1]);
         if (hm?.[1]) height = Number(hm[1]);
-        codec = 'raw';
+        if (rawPhoto) codec = 'raw';
       } catch {
         // Ignore if sips cannot read dimensions directly
       }

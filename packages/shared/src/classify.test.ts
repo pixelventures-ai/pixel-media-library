@@ -4,6 +4,9 @@ import {
   classifyAspectRatio,
   classifyPath,
   getInsta360PrimarySiblingName,
+  getMediaType,
+  isRawPhoto,
+  previewOriginalStems,
   shouldIgnoreDir,
   shouldIgnoreFile,
 } from './classify.js';
@@ -46,18 +49,39 @@ describe('classifyPath & ignore rules', () => {
     assert.equal(unwrappedRoot.subFolder, 'Archive/Media');
   });
 
-  it('shouldIgnoreDir respects extraIgnoreDirNames without hardcoding studio folders', () => {
-    assert.equal(shouldIgnoreDir('.Spotlight-V100'), true);
-    assert.equal(shouldIgnoreDir('Backup.sparsebundle'), true);
-    assert.equal(shouldIgnoreDir('CustomScratch'), false);
-    assert.equal(shouldIgnoreDir('CustomScratch', ['CustomScratch']), true);
+  it('shouldIgnoreDir leaves out only folders without data, and the ones a person lists', () => {
+    for (const name of ['.Spotlight-V100', '.Trashes', '.git', 'node_modules', 'Backup.sparsebundle', '']) {
+      assert.equal(shouldIgnoreDir(name), true, name);
+    }
+    for (const name of ['CustomScratch', '.hidden', 'LRV', 'JianyingPro Presets', 'Trip.photoslibrary', 'Film.fcpbundle']) {
+      assert.equal(shouldIgnoreDir(name), false, name);
+    }
+    assert.equal(shouldIgnoreDir('CustomScratch', ['customscratch']), true);
   });
 
-  it('shouldIgnoreFile skips sidecars and accepts supported media', () => {
-    assert.equal(shouldIgnoreFile('._IMG_001.JPG'), true);
-    assert.equal(shouldIgnoreFile('VID_001.lrv'), true);
-    assert.equal(shouldIgnoreFile('VID_001.insv'), false);
-    assert.equal(shouldIgnoreFile('DSC001.ARW'), false);
+  it('shouldIgnoreFile leaves out what is not a photo or video', () => {
+    for (const name of ['._IMG_001.JPG', '.DS_Store', 'notes.pdf', 'song.mp3', '']) assert.equal(shouldIgnoreFile(name), true, name);
+    for (const name of ['VID_001.insv', 'DSC001.ARW', 'GL010001.LRV']) assert.equal(shouldIgnoreFile(name), false, name);
+  });
+
+  it('getMediaType knows every photo and video, and the small previews of cameras', () => {
+    assert.equal(getMediaType('a.AVI'), 'video');
+    assert.equal(getMediaType('a.lrv'), 'video');
+    assert.equal(getMediaType('a.THM'), 'photo');
+    assert.equal(getMediaType('a.gif'), 'photo');
+    assert.equal(getMediaType('a.pdf'), null);
+    assert.equal(isRawPhoto('a.NEF'), true);
+    assert.equal(isRawPhoto('a.tif'), false);
+  });
+
+  it('previewOriginalStems gives the names a camera uses for the original', () => {
+    assert.deepEqual(previewOriginalStems('DJI_0001.LRF'), ['dji_0001']);
+    assert.deepEqual(previewOriginalStems('GL010123.LRV'), ['gl010123', 'gx010123', 'gh010123']);
+    assert.deepEqual(previewOriginalStems('LRV_20260117_142834_01_045.lrv'), [
+      'lrv_20260117_142834_01_045',
+      'vid_20260117_142834_00_045',
+      'vid_20260117_142834_10_045',
+    ]);
   });
 
   it('getInsta360PrimarySiblingName pairs _10_ with _00_', () => {

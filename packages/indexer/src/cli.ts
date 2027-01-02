@@ -14,7 +14,6 @@ import {
   estimateIndexCostUsd,
   GEMINI_ANALYSIS_MODEL,
   GEMINI_EMBEDDING_MODEL,
-  getInsta360PrimarySiblingName,
   getMediaType,
   MAX_WAVE_PROXY_GB,
   loadLibraryConfig,
@@ -27,7 +26,7 @@ import {
   type TranscriptWord,
 } from '@pixel-media-library/shared';
 import { computeContentHash } from './fingerprint.js';
-import { arrangePlaces, isGone, isThere, plainReason, rootOf, unreadableKey } from './places.js';
+import { arrangePlaces, holdsOther, isGone, isThere, plainReason, rootOf, unreadableKey } from './places.js';
 import { probeMediaFile, unreadableProbe, type MediaProbeResult } from './probe.js';
 import {
   createPhotoProxy,
@@ -44,9 +43,11 @@ import {
   embedKeyframeImage,
   embedSceneText,
   getGeminiBatchStatus,
+  isNoLongerThere,
   isTerminalBatchState,
   submitGeminiBatch,
   uploadProxyToGemini,
+  wasNotPaid,
   type BatchRequestEntry,
 } from './gemini.js';
 import { deleteKeyframes, uploadKeyframe } from './r2.js';
@@ -60,6 +61,14 @@ import {
   writeCachedTranscript,
 } from './retranscribe.js';
 import {
+  discoverMediaFiles,
+  MediaRules,
+  statMediaFile,
+  takenByScan,
+  type DiscoveredFile,
+  type DiscoveryResult,
+} from './walk.js';
+import {
   isSpeechFilterAvailable,
   isWhisperAvailable,
   sliceWordsForWindow,
@@ -67,9 +76,12 @@ import {
   whisperModelLabel,
 } from './whisper.js';
 import {
+  countPaidTry,
   fileIsBack,
+  isGivenUp,
   isGoneForGood,
   loadState as rawLoadState,
+  MAX_PAID_TRIES,
   MISSING_HOLD_DAYS,
   resolveStatePath,
   saveState as rawSaveState,
@@ -104,10 +116,6 @@ function classifyConfiguredPath(mediaRoot: string, filePath: string) {
   });
 }
 
-function shouldIgnoreConfiguredDir(dirName: string): boolean {
-  return shouldIgnoreDir(dirName, activeConfig.ignoreDirNames);
-}
-
 function loadState() {
   return rawLoadState(resolveStatePath(activeConfig));
 }
@@ -136,6 +144,7 @@ interface ParsedArgs {
   reconcileOnly: boolean;
   allowMassDelete: boolean;
   redo: boolean;
+  retryFailed: boolean;
   minFreeGb: number;
 }
 
@@ -160,6 +169,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     reconcileOnly: false,
     allowMassDelete: false,
     redo: false,
+    retryFailed: false,
     minFreeGb: 50,
   };
 
@@ -209,6 +219,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       args.allowMassDelete = true;
     } else if (flag === '--redo') {
       args.redo = true;
+    } else if (flag === '--retry-failed') {
+      args.retryFailed = true;
     } else if (flag === '--min-free-gb' && next) {
       args.minFreeGb = Number(next);
       i++;
@@ -217,29 +229,13 @@ function parseArgs(argv: string[]): ParsedArgs {
   return args;
 }
 
-interface DiscoveredFile {
-  filePath: string;
-  mediaRoot: string;
-  size: number;
-  mtimeMs: number;
-  /** Set when not even size and date could be read. */
-  error?: unknown;
-}
-
-interface DiscoveryResult {
-  files: DiscoveredFile[];
-  mountedRoots: Set<string>;
-  rootFileCounts: Map<string, number>;
-  /** Folders and media roots that could not be opened. */
-  unopened: string[];
-  /** What is on the drive but is not something this tool indexes, by kind. */
-  notMedia: Map<string, number>;
-}
-
 /** What a run has to say at its end, so that nothing is left out without a word. */
 interface RunReport {
   unopened: string[];
-  notMedia: Map<string, number>;
+  notMedia: DiscoveryResult['notMedia'];
+  ignored: DiscoveryResult['ignored'];
+  /** Content hashes of files that are not tried again by themselves, because every try costs money. */
+  givenUp: Set<string>;
   /** Files whose entry could not even be written. */
   unsaved: string[];
   /** Null until the run has gone through all files. */
@@ -251,6 +247,18 @@ function printNotMedia(notMedia: Map<string, number>): void {
   if (notMedia.size === 0) return;
   const kinds = [...notMedia].sort((a, b) => b[1] - a[1]).map(([kind, count]) => `${count} ${kind}`);
   console.log(`Not indexed by this tool: ${kinds.join(', ')}`);
+}
+
+function printIgnored(ignored: DiscoveryResult['ignored']): void {
+  if (activeConfig.ignoreDirNames.length === 0) return;
+  let photos = 0;
+  let videos = 0;
+  for (const { photo, video } of ignored.values()) {
+    photos += photo;
+    videos += video;
+  }
+  const names = [...ignored.keys()].map((name) => `"${name}"`).join(', ');
+  console.log(`Left out by your ignoreDirNames: ${photos} photo(s), ${videos} video(s)${names ? ` in ${names}` : ''}`);
 }
 
 function printUnopened(unopened: string[]): void {
@@ -271,9 +279,16 @@ function limitsOf(args: ParsedArgs): string[] {
 
 function printRunReport(args: ParsedArgs, report: RunReport): void {
   printNotMedia(report.notMedia);
-  if (unreadable.size > 0) {
+  if (args.files.length === 0) printIgnored(report.ignored);
+  const triedAgain = unreadable.size - report.givenUp.size;
+  if (triedAgain > 0) {
     console.warn(
-      `[scan] ${unreadable.size} file(s) could not be read. Each has an entry with the reason and is tried again on the next run.`,
+      `[scan] ${triedAgain} file(s) could not be read. Each has an entry with the reason and is tried again on the next run.`,
+    );
+  }
+  if (report.givenUp.size > 0) {
+    console.warn(
+      `[scan] ${report.givenUp.size} file(s) got no description in ${MAX_PAID_TRIES} paid tries and were not tried again. \`pnpm index:sync --retry-failed\` tries them once more.`,
     );
   }
   const limits = limitsOf(args);
@@ -287,88 +302,6 @@ function printRunReport(args: ParsedArgs, report: RunReport): void {
     for (const file of report.unsaved) console.error(`  ${file}`);
   }
   printUnopened(report.unopened);
-}
-
-async function discoverMediaFiles(roots: string[]): Promise<DiscoveryResult> {
-  const results: DiscoveredFile[] = [];
-  const mountedRoots = new Set<string>();
-  const rootFileCounts = new Map<string, number>();
-  const unopened: string[] = [];
-  const notMedia = new Map<string, number>();
-  const countNotMedia = (kind: string) => notMedia.set(kind, (notMedia.get(kind) ?? 0) + 1);
-
-  for (const rawRoot of roots) {
-    const root = path.resolve(rawRoot);
-    try {
-      await fs.access(root);
-    } catch {
-      console.warn(`[warn] Media root unavailable (unmounted?): ${root}`);
-      unopened.push(root);
-      continue;
-    }
-    mountedRoots.add(root);
-    rootFileCounts.set(root, 0);
-
-    const walk = async (dir: string) => {
-      let entries;
-      try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
-      } catch (err) {
-        console.warn(`[warn] Cannot read dir ${dir}: ${String(err)}`);
-        unopened.push(dir);
-        return;
-      }
-
-      const fileNameSet = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
-
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          if (shouldIgnoreConfiguredDir(entry.name)) {
-            countNotMedia(`folder "${entry.name}"`);
-            continue;
-          }
-          await walk(path.join(dir, entry.name));
-        } else if (entry.isFile()) {
-          if (shouldIgnoreFile(entry.name)) {
-            countNotMedia(
-              entry.name.startsWith('._')
-                ? '._ (written by macOS)'
-                : path.extname(entry.name).toLowerCase() || `"${entry.name}"`,
-            );
-            continue;
-          }
-          // Insta360 paired-lens dedup: skip _10_ ONLY when _00_ sibling exists
-          const primarySibling = getInsta360PrimarySiblingName(entry.name);
-          if (primarySibling && fileNameSet.has(primarySibling)) {
-            countNotMedia('second lens of a 360 recording (_10_)');
-            continue;
-          }
-          const full = path.join(dir, entry.name);
-          const found = await statMediaFile(full, root);
-          if (!found) continue; // Removed since the folder was listed
-          results.push(found);
-          rootFileCounts.set(root, (rootFileCounts.get(root) ?? 0) + 1);
-        } else if (entry.isSymbolicLink()) {
-          countNotMedia('link (not followed)');
-        }
-      }
-    };
-
-    await walk(root);
-  }
-
-  return { files: results, mountedRoots, rootFileCounts, unopened, notMedia };
-}
-
-/** Null when there is no such file. */
-async function statMediaFile(filePath: string, mediaRoot: string): Promise<DiscoveredFile | null> {
-  try {
-    const st = await fs.stat(filePath);
-    return { filePath, mediaRoot, size: st.size, mtimeMs: st.mtimeMs };
-  } catch (error) {
-    if (!(await isThere(filePath))) return null;
-    return { filePath, mediaRoot, size: 0, mtimeMs: 0, error };
-  }
 }
 
 function findMatchingRoot(filePath: string, roots: string[]): string {
@@ -475,7 +408,10 @@ async function updatePlaces(
   dryRun = false,
 ): Promise<{ main: string; allGone: boolean }> {
   const before = [asset.localPath, ...asset.otherPaths];
-  const { main, others, allGone } = await arrangePlaces(found ? [...before, found] : before, activeRoots);
+  const candidates = before.filter((p) => !holdsOther(state.knownPaths, p, asset.contentHash));
+  if (found) candidates.push(found);
+  if (candidates.length === 0) return { main: asset.localPath, allGone: true };
+  const { main, others, allGone } = await arrangePlaces(candidates, activeRoots);
   if (allGone) return { main, allGone };
   if (main !== asset.localPath) {
     console.log(`[sync] ${dryRun ? 'Would move' : 'Moved'} ($0): ${asset.localPath} -> ${main}`);
@@ -488,7 +424,8 @@ async function updatePlaces(
 
 /**
  * The file at this path holds something else now. Its old entry moves on to another place of the old content,
- * or goes when all it said was "could not be read". A described file without another place stays as it is.
+ * or goes when all it said was "could not be read". A described file without another place counts as deleted from
+ * the next sync on, with the same waiting time.
  */
 async function releasePath(filePath: string, oldHash: string, state: LocalIndexerState): Promise<void> {
   const old = await loadPlaced(oldHash);
@@ -594,16 +531,18 @@ async function recordUnreadable(
 }
 
 /** Every file that is not fully described, by each of its places. Files in a running batch are left alone. */
-async function loadUnfinished(state: LocalIndexerState): Promise<Map<string, string>> {
+async function loadUnfinished(
+  state: LocalIndexerState,
+): Promise<Map<string, { contentHash: string; reason: string | null }>> {
   const inBatch = new Set(state.activeBatches.flatMap((b) => b.waveItems.map((w) => w.assetId)));
   const rows = await getDb()
-    .select(placedColumns)
+    .select({ ...placedColumns, reason: assets.errorMessage })
     .from(assets)
     .where(sql`${assets.status} = 'failed' OR NOT ${isDescribed}`);
-  const byPath = new Map<string, string>();
+  const byPath = new Map<string, { contentHash: string; reason: string | null }>();
   for (const row of rows) {
     if (inBatch.has(row.id)) continue;
-    for (const place of [row.localPath, ...row.otherPaths]) byPath.set(place, row.contentHash);
+    for (const place of [row.localPath, ...row.otherPaths]) byPath.set(place, row);
   }
   return byPath;
 }
@@ -627,6 +566,7 @@ async function deleteAssetCompletely(
   await db.delete(assets).where(eq(assets.id, asset.id));
 
   delete state.indexedHashes[asset.contentHash];
+  if (state.paidTries) delete state.paidTries[asset.contentHash];
   for (const [knownPath, entry] of Object.entries(state.knownPaths)) {
     if (entry.assetId === asset.id || entry.contentHash === asset.contentHash) {
       delete state.knownPaths[knownPath];
@@ -735,6 +675,7 @@ async function finishAssets(
         .where(eq(assets.id, item.assetId))
         .returning({ localPath: assets.localPath, otherPaths: assets.otherPaths });
       unreadable.delete(item.assetId);
+      if (state.paidTries) delete state.paidTries[item.contentHash];
       state.indexedHashes[item.contentHash] = {
         assetId: item.assetId,
         localPath: row?.localPath ?? item.localPath,
@@ -917,7 +858,14 @@ async function finalizeActiveBatch(
   actualUsd: number;
 }> {
   const deadline = Date.now() + maxWaitMs;
-  let job = await getGeminiBatchStatus(batchRec.geminiBatchName);
+  // A batch that is no longer there, as after some days with the Mac off, has failed. It must not block every run.
+  const expired = { name: batchRec.geminiBatchName, state: JobState.JOB_STATE_EXPIRED };
+  let job: Awaited<ReturnType<typeof getGeminiBatchStatus>> = await getGeminiBatchStatus(
+    batchRec.geminiBatchName,
+  ).catch((err) => {
+    if (!isNoLongerThere(err)) throw err;
+    return expired;
+  });
   console.log(`[batch] ${batchRec.geminiBatchName} state=${job.state}`);
 
   while (!isTerminalBatchState(String(job.state))) {
@@ -952,12 +900,11 @@ async function finalizeActiveBatch(
       await saveState(state);
     }
 
-    if (job.state !== JobState.JOB_STATE_SUCCEEDED || !job.dest?.fileName) {
+    const failBatch = async (jobState: string, errMsg: string): Promise<never> => {
       shouldRemoveFromActive = true;
-      const errMsg = job.error?.message ?? `Batch ended in state ${job.state}`;
       await db
         .update(batchJobs)
-        .set({ status: String(job.state), completedAt: new Date() })
+        .set({ status: jobState, completedAt: new Date() })
         .where(eq(batchJobs.geminiBatchName, batchRec.geminiBatchName));
       const reason = `no description came back (${plainReason(errMsg)})`;
       await finishAssets(
@@ -967,9 +914,16 @@ async function finalizeActiveBatch(
         state,
       );
       throw new Error(`Batch failed: ${errMsg}`);
+    };
+    const resultFile = job.state === JobState.JOB_STATE_SUCCEEDED ? job.dest?.fileName : undefined;
+    if (!resultFile) {
+      return await failBatch(String(job.state), job.error?.message ?? `Batch ended in state ${job.state}`);
     }
 
-    const entries = await downloadAndParseBatchResults(job.dest.fileName, batchRec.waveTempDir);
+    const entries = await downloadAndParseBatchResults(resultFile, batchRec.waveTempDir).catch((err) => {
+      if (!isNoLongerThere(err)) throw err;
+      return failBatch('RESULT_GONE', 'its result is no longer there');
+    });
     const byKey = new Map(entries.map((e) => [e.key, e]));
 
     let totalInput = 0;
@@ -1035,7 +989,15 @@ async function finalizeActiveBatch(
 
 /** Scans and indexes, then says what was left out. False when something could not be opened or noted. */
 async function runScan(args: ParsedArgs): Promise<boolean> {
-  const report: RunReport = { unopened: [], notMedia: new Map(), unsaved: [], notTaken: null, notTakenNew: 0 };
+  const report: RunReport = {
+    unopened: [],
+    notMedia: new Map(),
+    ignored: new Map(),
+    givenUp: new Set(),
+    unsaved: [],
+    notTaken: null,
+    notTakenNew: 0,
+  };
   unreadable.clear();
   try {
     await scanAndIndex(args, report);
@@ -1077,12 +1039,13 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
   } else {
     // Discover ALL files across mounted roots (both business & personal) BEFORE filtering
     // so cross-collection moves and deletions are always reconciled accurately.
-    const disc = await discoverMediaFiles(args.roots);
+    const disc = await discoverMediaFiles(args.roots, activeConfig.ignoreDirNames);
     discovered = disc.files;
     mountedRoots = disc.mountedRoots;
     rootFileCounts = disc.rootFileCounts;
     report.unopened = disc.unopened;
     report.notMedia = disc.notMedia;
+    report.ignored = disc.ignored;
   }
 
   console.log(`[scan] Discovered ${discovered.length} candidate media file(s).`);
@@ -1103,8 +1066,12 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
   const pendingByHash = new Map<string, (typeof pending)[number]>();
 
   // Entries without a full description do not count as done, whatever the local notes say.
-  const unfinished = args.dryRun ? new Map<string, string>() : await loadUnfinished(state);
-  for (const hash of unfinished.values()) delete state.indexedHashes[hash];
+  const unfinished: Awaited<ReturnType<typeof loadUnfinished>> = args.dryRun ? new Map() : await loadUnfinished(state);
+  const reasons = new Map<string, string | null>();
+  for (const { contentHash, reason } of unfinished.values()) {
+    delete state.indexedHashes[contentHash];
+    reasons.set(contentHash, reason);
+  }
 
   const isWanted = (cls: ReturnType<typeof classifyConfiguredPath>): boolean => {
     if (!args.includePersonal && cls.collection !== 'business') return false;
@@ -1123,7 +1090,7 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
   // Called when the new entry is written, never before: a run that stops early leaves no gap.
   const releaseOldContent = async (hash: string, paths: string[]) => {
     for (const p of paths) {
-      const oldHash = unfinished.get(p) ?? inIndex.get(p)?.contentHash;
+      const oldHash = unfinished.get(p)?.contentHash ?? inIndex.get(p)?.contentHash;
       if (oldHash && oldHash !== hash) await releasePath(p, oldHash, state);
     }
   };
@@ -1235,6 +1202,15 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
       continue;
     }
 
+    if (isGivenUp(state, hash) && !args.retryFailed) {
+      report.givenUp.add(hash);
+      if (!args.dryRun) {
+        await recordUnreadable(disc, hash, probe, reasons.get(hash) ?? 'no description came back', state);
+        await releaseOldContent(hash, [disc.filePath]);
+      }
+      continue;
+    }
+
     const item = { disc, hash, probe, copies: [] };
     pendingByHash.set(hash, item);
     pending.push(item);
@@ -1262,8 +1238,14 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
         const places = a.otherPaths.length > 0 ? await updatePlaces(a, null, state, args.dryRun) : null;
         if (places && places.main !== a.localPath) movedCount++;
         // A file that is still on disk (e.g. in an ignored or locked folder) is never deleted!
-        if (presentHashes.has(a.contentHash) || (places ? !places.allGone : await isThere(a.localPath))) {
+        const isStillThere =
+          presentHashes.has(a.contentHash) ||
+          (places
+            ? !places.allGone
+            : !holdsOther(state.knownPaths, a.localPath, a.contentHash) && (await isThere(a.localPath)));
+        if (isStillThere) {
           fileIsBack(state, a.localPath);
+          fileIsBack(state, a.contentHash);
         } else {
           missingCandidates.push(a);
         }
@@ -1286,7 +1268,10 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
       for (const missing of missingCandidates) {
         // A dry run looks at a copy, so it never starts the clock.
         const noted = args.dryRun ? { ...state, missingSince: { ...state.missingSince } } : state;
-        if (!isGoneForGood(noted, missing.localPath)) {
+        // The path of an overwritten file is in use, so its clock runs under its content.
+        const isOverwritten = holdsOther(state.knownPaths, missing.localPath, missing.contentHash);
+        const clock = isOverwritten ? missing.contentHash : missing.localPath;
+        if (!isGoneForGood(noted, clock)) {
           held++;
           continue;
         }
@@ -1294,7 +1279,7 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
           console.log(`[dry-run] Would delete missing asset: ${missing.localPath}`);
         } else {
           await deleteAssetCompletely(missing, state);
-          fileIsBack(state, missing.localPath);
+          fileIsBack(state, clock);
         }
         deletedCount++;
       }
@@ -1357,6 +1342,25 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
   let totalWaveOutput = 0;
   let totalWaveUsd = 0;
 
+  /**
+   * Makes a call that costs money for these files. The try is counted before, so a crash right after cannot
+   * lead to paying for the same file again and again.
+   */
+  const pay = async <T>(items: ActiveBatchWaveItem[], call: () => Promise<T>): Promise<T> => {
+    const hashes = items.map((i) => i.contentHash);
+    countPaidTry(state, hashes, 1);
+    await saveState(state);
+    try {
+      return await call();
+    } catch (err) {
+      if (wasNotPaid(err)) {
+        countPaidTry(state, hashes, -1);
+        await saveState(state);
+      }
+      throw err;
+    }
+  };
+
   const flushWave = async () => {
     if (waveItems.length === 0) {
       await removeWaveTempDir(waveTempDir);
@@ -1394,7 +1398,11 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
             gpsLat: item.gpsLat,
             gpsLon: item.gpsLon,
           }, activeProfileMarkdown);
-          const res = await analyzeRealtime(item.uploadedFileUri, item.uploadedMimeType, prompt).catch((err) => {
+          // All parts of a long video are one try.
+          const isFirstPart = waveItems[i - 1]?.assetId !== item.assetId;
+          const res = await pay(isFirstPart ? [item] : [], () =>
+            analyzeRealtime(item.uploadedFileUri, item.uploadedMimeType, prompt),
+          ).catch((err) => {
             errors.set(item.assetId, `no description came back (${plainReason(err)})`);
             return null;
           });
@@ -1456,19 +1464,10 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
       }, activeProfileMarkdown),
     }));
 
-    const submitted = await submitGeminiBatch(entries, waveTempDir, waveId);
+    const submitted = await submitGeminiBatch(entries, waveTempDir, waveId, (call) => pay(waveItems, call));
     console.log(
       `[batch] Submitted ${submitted.batchName} (${waveItems.length} item(s), ${(waveProxyBytes / 1e6).toFixed(1)} MB, est=$${waveEst.totalUsd.toFixed(4)})`,
     );
-
-    const db = getDb();
-    const assetIds = [...new Set(waveItems.map((w) => w.assetId))];
-    await db.insert(batchJobs).values({
-      geminiBatchName: submitted.batchName,
-      assetIds,
-      status: submitted.state,
-      estimatedCostUsd: waveEst.totalUsd.toFixed(6),
-    });
 
     const record: ActiveBatchRecord = {
       geminiBatchName: submitted.batchName,
@@ -1480,8 +1479,17 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
       estimatedCostUsd: waveEst.totalUsd,
       submittedAt: new Date().toISOString(),
     };
+    // First of all, or a failure below would lose what was just paid for.
     state.activeBatches.push(record);
     await saveState(state);
+    await getDb()
+      .insert(batchJobs)
+      .values({
+        geminiBatchName: submitted.batchName,
+        assetIds: [...new Set(waveItems.map((w) => w.assetId))],
+        status: submitted.state,
+        estimatedCostUsd: waveEst.totalUsd.toFixed(6),
+      });
 
     const pollMs = waveItems.length <= 10 ? 10_000 : 30_000;
     const outcome = await finalizeActiveBatch(record, state, pollMs, 45 * 60_000, args.useWhisper);
@@ -1687,7 +1695,7 @@ function isInIndex(places: Map<string, PlaceInIndex>, disc: DiscoveredFile): boo
   return place !== undefined && (place.size === null || place.size === disc.size);
 }
 
-function printNotInIndex(files: DiscoveredFile[], places: Map<string, PlaceInIndex>): void {
+function printNotInIndex(files: DiscoveredFile[], places: Map<string, PlaceInIndex>, state: LocalIndexerState): void {
   const missing = files.filter((f) => !isInIndex(places, f));
   const personal = missing.filter(
     (f) => classifyConfiguredPath(f.mediaRoot, f.filePath).collection === 'personal',
@@ -1695,19 +1703,21 @@ function printNotInIndex(files: DiscoveredFile[], places: Map<string, PlaceInInd
   console.log(
     `Not in the index yet: ${missing.length} (business=${missing.length - personal}, personal=${personal})`,
   );
-  const failed = files.filter((f) => isInIndex(places, f) && places.get(f.filePath)!.isUnreadable).length;
-  console.log(`In the index, but could not be read: ${failed}`);
+  const failed = files.filter((f) => isInIndex(places, f) && places.get(f.filePath)!.isUnreadable);
+  console.log(`In the index, but could not be read: ${failed.length}`);
+  const givenUp = failed.filter((f) => isGivenUp(state, places.get(f.filePath)!.contentHash)).length;
+  console.log(`Not tried again after ${MAX_PAID_TRIES} paid tries: ${givenUp} (\`pnpm index:sync --retry-failed\` tries them)`);
 }
 
 async function runStatus(args: ParsedArgs): Promise<boolean> {
   const state = await loadState();
-  const { files, unopened, notMedia } = await discoverMediaFiles(args.roots);
+  const { files, unopened, notMedia, ignored } = await discoverMediaFiles(args.roots, activeConfig.ignoreDirNames);
   const personal = files.filter(
     (f) => classifyConfiguredPath(f.mediaRoot, f.filePath).collection === 'personal',
   ).length;
   console.log(`Media roots: ${args.roots.join(', ')}`);
   console.log(`Discovered: ${files.length} (business=${files.length - personal}, personal=${personal})`);
-  printNotInIndex(files, args.checkDb ? await placesInDb() : placesInState(state));
+  printNotInIndex(files, args.checkDb ? await placesInDb() : placesInState(state), state);
   console.log(`Local state indexed hashes: ${Object.keys(state.indexedHashes).length}`);
   console.log(`Active in-flight Gemini batches: ${state.activeBatches.length}`);
 
@@ -1724,6 +1734,7 @@ async function runStatus(args: ParsedArgs): Promise<boolean> {
     console.log('Neon DB asset counts:', assetCounts);
   }
   printNotMedia(notMedia);
+  printIgnored(ignored);
   printUnopened(unopened);
   return unopened.length === 0;
 }
@@ -1731,7 +1742,8 @@ async function runStatus(args: ParsedArgs): Promise<boolean> {
 /** How long the watcher waits for more files before it starts. Shorter in tests. */
 const WATCH_DELAY_MS = Number(process.env.PIXEL_MEDIA_WATCH_DELAY_MS) || 120_000;
 
-async function runWatch(args: ParsedArgs): Promise<void> {
+async function runWatch(watchArgs: ParsedArgs): Promise<void> {
+  const args = { ...watchArgs, retryFailed: false }; // Only a person asks for more paid tries
   console.log(`[watch] Starting incremental watcher on: ${args.roots.join(', ')}`);
   console.log('[watch] Zero idle Neon polling enabled (tracks adds, moves, and deletes).');
 
@@ -1757,7 +1769,7 @@ async function runWatch(args: ParsedArgs): Promise<void> {
     if (running || (addedQueue.size === 0 && unlinkedQueue.size === 0)) return;
     running = true;
     let nextDelayMs: number | undefined;
-    const addedFiles = [...addedQueue];
+    const addedFiles = takenByScan([...addedQueue], args.roots, activeConfig.ignoreDirNames);
     const unlinkedFiles = [...unlinkedQueue];
     addedQueue.clear();
     unlinkedQueue.clear();
@@ -1829,14 +1841,18 @@ async function runWatch(args: ParsedArgs): Promise<void> {
   const checkAtStart = async () => {
     running = true;
     try {
-      const { files, unopened } = await discoverMediaFiles(args.roots);
-      const unfinished = await loadUnfinished(await loadState());
-      const again = files.filter((f) => unfinished.has(f.filePath)).map((f) => f.filePath);
+      const { files, unopened } = await discoverMediaFiles(args.roots, activeConfig.ignoreDirNames);
+      const state = await loadState();
+      const unfinished = await loadUnfinished(state);
+      const again = files
+        .map((f) => f.filePath)
+        .filter((p) => unfinished.has(p) && !isGivenUp(state, unfinished.get(p)!.contentHash));
       if (again.length > 0) {
         console.log(`[watch] Trying ${again.length} file(s) again that could not be read before.`);
         await runScan({ ...args, command: 'scan', files: again, mode: 'batch' });
       }
-      printNotInIndex(files, placesInState(await loadState()));
+      const after = await loadState();
+      printNotInIndex(files, placesInState(after), after);
       console.log('[watch] `pnpm index:sync` takes files that came while the watcher was off.');
       printUnopened(unopened);
     } catch (err) {
@@ -1847,18 +1863,32 @@ async function runWatch(args: ParsedArgs): Promise<void> {
     }
   };
 
+  // The same rules as the scan. The watcher keeps every file it watches open, and macOS allows a limited number,
+  // so it watches nothing that a scan would leave out.
+  const watchedRoots = new Set(args.roots.map((root) => path.resolve(root)));
+  let rules = new MediaRules(args.roots);
+  let rulesReadAt = Date.now();
+  const isLeftOut = (filePath: string): boolean => {
+    if (Date.now() - rulesReadAt > 10_000) {
+      rules = new MediaRules(args.roots);
+      rulesReadAt = Date.now();
+    }
+    return shouldIgnoreFile(path.basename(filePath)) || rules.whyLeftOut(filePath) !== null;
+  };
   const watcher = chokidar.watch(args.roots, {
     ignoreInitial: true,
+    followSymlinks: false,
+    ignorePermissionErrors: true, // or a locked file would be passed over without an entry
     awaitWriteFinish: { stabilityThreshold: 5000, pollInterval: 1000 },
-    ignored: (filePath: string) => {
-      const base = path.basename(filePath);
-      if (base.startsWith('._') || base === '.DS_Store') return true;
-      return shouldIgnoreConfiguredDir(base);
+    ignored: (filePath, stats) => {
+      if (watchedRoots.has(path.resolve(filePath))) return false;
+      if (shouldIgnoreDir(path.basename(filePath), activeConfig.ignoreDirNames)) return true;
+      return Boolean(stats?.isFile() && isLeftOut(filePath));
     },
   });
 
   watcher.on('add', (filePath: string) => {
-    if (shouldIgnoreFile(path.basename(filePath)) || !getMediaType(filePath)) return;
+    if (shouldIgnoreFile(path.basename(filePath))) return;
     console.log(`[watch] Detected new/moved media: ${filePath}`);
     unlinkedQueue.delete(filePath);
     addedQueue.add(filePath);
@@ -1866,7 +1896,7 @@ async function runWatch(args: ParsedArgs): Promise<void> {
   });
 
   watcher.on('unlink', (filePath: string) => {
-    if (shouldIgnoreFile(path.basename(filePath)) || !getMediaType(filePath)) return;
+    if (shouldIgnoreFile(path.basename(filePath))) return;
     console.log(`[watch] Detected removed media: ${filePath}`);
     addedQueue.delete(filePath);
     unlinkedQueue.add(filePath);

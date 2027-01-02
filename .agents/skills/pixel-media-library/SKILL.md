@@ -37,5 +37,6 @@ Run inside `pixel-media-library`:
 - Reconcile moved, renamed, reorganized, and deleted files (`$0`): `pnpm index:sync --reconcile-only` (add `--dry-run` first to preview)
 - Dry-run cost preview for new files: `pnpm index:scan --dry-run --max-estimated-usd 25`
 - Index new files + reconcile moves/deletes (runs local Whisper automatically): `pnpm index:sync --max-estimated-usd 25`
+- Try files again whose description failed three times (each try costs money): `pnpm index:sync --retry-failed --max-estimated-usd 25`
 - Backfill local Whisper word-level transcripts on older indexed videos (`$0`): `pnpm index:transcribe --limit 25`
 - Optional always-on watcher (adds, moves, and safe deletes): `./scripts/launchd/install-launchd.sh`

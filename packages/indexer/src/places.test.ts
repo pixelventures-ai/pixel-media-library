@@ -71,6 +71,71 @@ describe('a file that is in several places', () => {
     assert.deepEqual(await places(), [['Personal/a.jpg', [], 'personal']]);
   });
 
+  describe('that is overwritten in place', () => {
+    const day = 86_400_000;
+    const stateFile = () => path.join(w.dir, 'state.json');
+    /** Moves the clock of every file that is waiting to be removed. */
+    async function wait(days: number): Promise<void> {
+      const state = JSON.parse(await fs.readFile(stateFile(), 'utf8'));
+      for (const [key, since] of Object.entries(state.missingSince as Record<string, string>)) {
+        state.missingSince[key] = new Date(Date.parse(since) - days * day).toISOString();
+      }
+      await fs.writeFile(stateFile(), JSON.stringify(state));
+    }
+
+    it('keeps the old description for 30 days, like that of a deleted file', async () => {
+      await w.photo('Oak Street/a.jpg', 'red');
+      const [old] = await (await w.sync(), w.assets());
+      await w.photo('Oak Street/a.jpg', 'blue');
+      await w.sync();
+      assert.equal((await w.assets()).length, 2);
+      assert.match(await w.sync(), /Kept the analysis of 1 missing file/);
+      await wait(20);
+      await w.sync();
+      assert.equal((await w.assets()).length, 2);
+      await wait(20);
+      await w.sync();
+      const left = await w.assets();
+      assert.equal(left.length, 1);
+      assert.notEqual(left[0]!.id, old!.id);
+      assert.deepEqual(await w.index(), { 'Oak Street/a.jpg': ['indexed', 1, 0] });
+      assert.equal(w.cloud.keyframes.size, 1);
+    });
+
+    it('uses the old description again when the old content comes back, here or elsewhere', async () => {
+      const a = await w.photo('Oak Street/a.jpg', 'red');
+      const spare = path.join(w.dir, 'spare.jpg');
+      await fs.copyFile(a, spare);
+      await w.sync();
+      await w.photo('Oak Street/a.jpg', 'blue');
+      await w.sync();
+      await w.sync();
+      await w.copy(spare, 'Website/a.jpg');
+      await w.sync();
+      assert.deepEqual(await places(), [
+        ['Oak Street/a.jpg', [], 'business'],
+        ['Website/a.jpg', [], 'business'],
+      ]);
+      await wait(40);
+      await w.sync();
+      assert.equal((await w.assets()).length, 2);
+      assert.equal(w.cloud.described.length, 2);
+    });
+
+    it('does not count a file that can no longer be opened as overwritten', async () => {
+      const a = await w.photo('Oak Street/a.jpg', 'red');
+      await w.sync();
+      await fs.utimes(a, new Date(), new Date(Date.now() + day)); // So it is looked at again
+      await fs.chmod(a, 0);
+      await w.sync();
+      assert.doesNotMatch(await w.sync(), /missing file/);
+      await fs.chmod(a, 0o644);
+      await w.sync();
+      assert.deepEqual(await w.index(), { 'Oak Street/a.jpg': ['indexed', 1, 0] });
+      assert.equal(w.cloud.described.length, 1);
+    });
+  });
+
   it('keeps the places on a drive that is unplugged', async () => {
     const second = path.join(w.dir, 'second-drive');
     await fs.mkdir(second);

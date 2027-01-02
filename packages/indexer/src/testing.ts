@@ -18,6 +18,12 @@ class FakeCloud {
   refuse = new Set<string>();
   /** Every batch ends as failed. */
   batchFails = false;
+  /** File names whose description is paid for, but is no use. */
+  garbage = new Set<string>();
+  /** Calls that are refused, which costs nothing: uploads, or the order for a description. */
+  refuseCalls: 'uploads' | 'orders' | null = null;
+  /** Results are gone, as they are two days after a batch. */
+  resultsGone = false;
   /** How many times a batch is still running when asked; the command asks again after 10 seconds. */
   stillRunning = 0;
   /** Names of the files a description was asked for, in order. */
@@ -52,7 +58,14 @@ class FakeCloud {
     const json = (value: unknown, headers: Record<string, string> = {}) =>
       res.writeHead(200, { 'Content-Type': 'application/json', ...headers }).end(JSON.stringify(value));
 
-    if (url.pathname.startsWith('/pixel-media-keyframes')) {
+    const isOrder = /:(batchGenerateContent|generateContent)$/.test(url.pathname);
+    const isUpload = url.pathname === '/upload/v1beta/files';
+    const isResult = url.pathname.endsWith(':download');
+    const refused = (isOrder && this.refuseCalls === 'orders') || (isUpload && this.refuseCalls === 'uploads');
+    if (refused || (isResult && this.resultsGone)) {
+      const error = { code: refused ? 400 : 404, message: refused ? 'Refused' : 'Not found', status: 'X' };
+      res.writeHead(error.code, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error }));
+    } else if (url.pathname.startsWith('/pixel-media-keyframes')) {
       if (req.method === 'PUT') this.keyframes.add(url.pathname.slice('/pixel-media-keyframes/'.length));
       for (const [, key] of body.toString('utf8').matchAll(/<Key>([^<]+)<\/Key>/g)) this.keyframes.delete(key!);
       res.writeHead(200, { 'Content-Type': 'application/xml' }).end(req.method === 'POST' ? '<DeleteResult/>' : '');
@@ -109,7 +122,7 @@ class FakeCloud {
       has_speech: false,
       is_usable: this.isUsable,
     };
-    const text = JSON.stringify({ scenes: [scene] });
+    const text = this.garbage.has(name) ? 'Sorry, I cannot help with that.' : JSON.stringify({ scenes: [scene] });
     return { response: { candidates: [{ content: { parts: [{ text }] } }], usageMetadata: {} } };
   }
 }
@@ -196,7 +209,7 @@ export class World {
           TMPDIR: this.dir,
           TEST_DB_ENDPOINT: this.db.endpoint,
           PIXEL_MEDIA_WATCH_DELAY_MS: '300',
-          PIXEL_MEDIA_CONFIG_PATH: path.join(this.dir, 'no-config.json'),
+          PIXEL_MEDIA_CONFIG_PATH: path.join(this.dir, 'config.json'),
           PIXEL_MEDIA_STATE_PATH: path.join(this.dir, 'state.json'),
           MEDIA_ROOTS: this.roots.join(','),
           DATABASE_URL: 'postgresql://test:test@test.invalid/test',

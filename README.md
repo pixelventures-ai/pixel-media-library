@@ -65,10 +65,11 @@ pnpm index:sync --reconcile-only
 ```
 
 #### Nothing is left out
-- **A file that cannot be read still gets an entry** with its name, its folder and the reason, so a search finds it. It is tried again on every `scan` and `sync`, and when the watcher starts. If only its description failed, each new try costs what describing it costs.
-- **A file in several places is described once** and keeps every place (`other_paths`). When the main one disappears, another becomes the main one for `$0`.
+- **A file that cannot be read still gets an entry** with its name, its folder and the reason, so a search finds it. It is tried again on every `scan` and `sync`, and when the watcher starts. A try that costs money is made three times; after that only `pnpm index:sync --retry-failed` tries again.
+- **A file in several places is described once** and keeps every place (`other_paths`). When the main one disappears, another becomes the main one for `$0`. The description of a deleted or overwritten file is kept for 30 days.
 - **A folder that cannot be opened** is named at the end, and the command exits with an error.
-- **Kinds this tool does not index** (other file types, folders on the ignore list, links, the second-lens file of a 360 recording) are counted at the end of every run and in `status`.
+- **Originals are taken, not the copies that programs make of them.** From a Photos library: the originals, and the largest version of a photo whose original is not on this Mac. From a Final Cut or iMovie library: the original media. A camera's small preview (`.lrv`, `.lrf`, `.thm`) is taken when its original is not there.
+- **What is not taken is counted** at the end of every run and in `status`: other kinds of files, system folders, the Trash, links, copies as above, the second lens of a 360 recording (a search for its name finds the recording), and the photos and videos in the folders of your own `ignoreDirNames`.
 
 ### 5. Deploy Remote MCP Server & Connect AI Clients
 Deploy `packages/mcp-server` to Vercel with your `DATABASE_URL`, `GEMINI_API_KEY`, `R2_*`, and `MCP_API_KEY` environment variables, then connect Antigravity / Claude Code:

@@ -70,6 +70,42 @@ describe('the watcher', () => {
     assert.deepEqual((await w.assets()).map((a) => a.collection), ['business', 'personal']);
   });
 
+  it('takes what a scan would take, and nothing else', async () => {
+    const lib = 'Trip.photoslibrary';
+    const id = '1AAAAAAA-1111-2222-3333-444444444444';
+    await w.photo('Oak Street/start.jpg', 'white');
+    await w.sync();
+    await startWatcher();
+
+    await w.video('Oak Street/GX010123.MP4', 'red');
+    await w.video('Oak Street/old.avi', 'blue');
+    await w.video('Oak Street/only.mp4', 'green');
+    await fs.rename(path.join(w.root, 'Oak Street/only.mp4'), path.join(w.root, 'Oak Street/DJI_0009.LRF'));
+    await w.write('Oak Street/GL010123.LRV', 'a small version of GX010123');
+    await w.photo('.hidden/a.jpg', 'yellow');
+    await w.photo('.Trash/b.jpg', 'orange');
+    await w.photo(`${lib}/resources/derivatives/1/${id}_1_105_c.jpeg`, 'purple');
+    await w.write(`${lib}/resources/renders/1/${id}_1_201_a.jpeg`, 'made by Photos');
+    await fs.symlink(path.join(w.root, 'Oak Street/start.jpg'), path.join(w.root, 'Oak Street/link.jpg'));
+    const locked = await w.photo('Oak Street/locked.jpg', 'pink');
+    await fs.chmod(locked, 0);
+
+    await until('six new files', async () => {
+      const states = Object.values(await w.index()).map(([status]) => status);
+      return states.length >= 7 && !states.includes('proxied');
+    });
+    assert.deepEqual(await w.index(), {
+      '.hidden/a.jpg': ['indexed', 1, 0],
+      'Oak Street/DJI_0009.LRF': ['indexed', 1, 0],
+      'Oak Street/GX010123.MP4': ['indexed', 1, 0],
+      'Oak Street/locked.jpg': ['failed', 0, 1],
+      'Oak Street/old.avi': ['indexed', 1, 0],
+      'Oak Street/start.jpg': ['indexed', 1, 0],
+      [`${lib}/resources/derivatives/1/${id}_1_105_c.jpeg`]: ['indexed', 1, 0],
+    });
+    assert.match((await w.run('status')).out, /Not in the index yet: 0/);
+  });
+
   it('takes files again after a run that failed', async () => {
     await startWatcher();
     w.cloud.batchFails = true;

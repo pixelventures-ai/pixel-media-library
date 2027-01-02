@@ -1,54 +1,66 @@
 import path from 'node:path';
 import type { UnwrapRule } from './config.js';
 
-export const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.m4v', '.insv']);
+export const VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.mov',
+  '.mkv',
+  '.m4v',
+  '.insv',
+  '.avi',
+  '.mts',
+  '.m2ts',
+  '.webm',
+  '.3gp',
+  '.wmv',
+  '.mpg',
+  '.mpeg',
+]);
+export const RAW_PHOTO_EXTENSIONS = new Set([
+  '.arw',
+  '.dng',
+  '.cr2',
+  '.cr3',
+  '.nef',
+  '.raf',
+  '.orf',
+  '.rw2',
+  '.pef',
+  '.srw',
+  '.gpr',
+]);
 export const PHOTO_EXTENSIONS = new Set([
   '.jpg',
   '.jpeg',
   '.png',
   '.webp',
   '.heic',
+  '.heif',
+  '.avif',
   '.insp',
-  '.arw',
-  '.dng',
-]);
-export const RAW_PHOTO_EXTENSIONS = new Set(['.arw', '.dng']);
-export const MEDIA_EXTENSIONS = new Set([...VIDEO_EXTENSIONS, ...PHOTO_EXTENSIONS]);
-
-export const IGNORED_EXTENSIONS = new Set([
-  '.lrv',
-  '.lrf',
-  '.thm',
-  '.xml',
-  '.srt',
-  '.gyro',
-  '.gpr',
-  '.argb',
+  '.tif',
+  '.tiff',
+  '.gif',
   '.bmp',
-  '.json',
-  '.list',
+  '.psd',
+  '.jp2',
+  ...RAW_PHOTO_EXTENSIONS,
 ]);
+/** Small versions a camera saves next to the real file. They only count when that is not there. */
+export const PREVIEW_VIDEO_EXTENSIONS = new Set(['.lrv', '.lrf']);
+export const PREVIEW_PHOTO_EXTENSIONS = new Set(['.thm']);
 
+/** Folders without data of a person: they belong to the system, the Trash or a programming tool. */
 export const IGNORED_DIR_NAMES = new Set([
   '.Spotlight-V100',
   '.TemporaryItems',
-  '.Trashes',
+  '.DocumentRevisions-V100',
   '.fseventsd',
   'System Volume Information',
-  'JianyingPro Presets',
-  'LRV',
+  '$RECYCLE.BIN',
   'node_modules',
   '.git',
 ]);
-
-export const IGNORED_DIR_SUFFIXES = [
-  '.sparsebundle',
-  '.fcpbundle',
-  '.photoslibrary',
-  '.imovielibrary',
-] as const;
-
-export const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
 
 export type MediaType = 'video' | 'photo';
 export type CollectionType = 'business' | 'personal';
@@ -69,29 +81,37 @@ export function shouldIgnoreDir(
   extraIgnoreDirNames?: readonly string[],
 ): boolean {
   if (!dirName) return true;
-  if (dirName.startsWith('.')) return true;
-  if (IGNORED_DIR_NAMES.has(dirName)) return true;
-  if (extraIgnoreDirNames?.some((n) => n === dirName || n.toLowerCase() === dirName.toLowerCase())) {
-    return true;
-  }
+  if (IGNORED_DIR_NAMES.has(dirName) || dirName.startsWith('.Trash')) return true;
   const lower = dirName.toLowerCase();
-  return IGNORED_DIR_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+  return lower.endsWith('.sparsebundle') || Boolean(extraIgnoreDirNames?.some((n) => n.toLowerCase() === lower));
 }
 
 export function shouldIgnoreFile(fileName: string): boolean {
-  if (!fileName) return true;
-  if (fileName.startsWith('._')) return true;
-  if (IGNORED_FILE_NAMES.has(fileName)) return true;
-  const ext = path.extname(fileName).toLowerCase();
-  if (IGNORED_EXTENSIONS.has(ext)) return true;
-  return !MEDIA_EXTENSIONS.has(ext);
+  return fileName.startsWith('._') || getMediaType(fileName) === null;
 }
 
 export function getMediaType(filePath: string): MediaType | null {
   const ext = path.extname(filePath).toLowerCase();
-  if (VIDEO_EXTENSIONS.has(ext)) return 'video';
-  if (PHOTO_EXTENSIONS.has(ext)) return 'photo';
+  if (VIDEO_EXTENSIONS.has(ext) || PREVIEW_VIDEO_EXTENSIONS.has(ext)) return 'video';
+  if (PHOTO_EXTENSIONS.has(ext) || PREVIEW_PHOTO_EXTENSIONS.has(ext)) return 'photo';
   return null;
+}
+
+export function isCameraPreview(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return PREVIEW_VIDEO_EXTENSIONS.has(ext) || PREVIEW_PHOTO_EXTENSIONS.has(ext);
+}
+
+/** The names, in small letters and without ending, under which the original of a camera's preview can be saved. */
+export function previewOriginalStems(fileName: string): string[] {
+  const stem = path.parse(fileName).name.toLowerCase();
+  const goPro = /^gl(\d{6})$/.exec(stem);
+  const insta360 = /^lrv_(\d{8}_\d{6})_\d{2}_(\d+)$/.exec(stem);
+  return [
+    stem,
+    ...(goPro ? [`gx${goPro[1]}`, `gh${goPro[1]}`] : []),
+    ...(insta360 ? [`vid_${insta360[1]}_00_${insta360[2]}`, `vid_${insta360[1]}_10_${insta360[2]}`] : []),
+  ];
 }
 
 export function isRawPhoto(filePath: string): boolean {

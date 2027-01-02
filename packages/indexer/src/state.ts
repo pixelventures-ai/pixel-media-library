@@ -58,6 +58,8 @@ export interface LocalIndexerState {
   lastSyncAt?: string;
   /** Files that disappeared, and when that was first seen. */
   missingSince?: Record<string, string>;
+  /** How often a description was paid for and brought nothing, by content hash. */
+  paidTries?: Record<string, number>;
 }
 
 export function resolveStatePath(
@@ -91,6 +93,7 @@ export async function loadState(stateFilePath?: string): Promise<LocalIndexerSta
       activeBatches: parsed.activeBatches ?? [],
       lastSyncAt: parsed.lastSyncAt,
       missingSince: parsed.missingSince ?? {},
+      paidTries: parsed.paidTries ?? {},
     };
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyState();
@@ -121,6 +124,20 @@ export function isGoneForGood(state: LocalIndexerState, filePath: string, now = 
     return false;
   }
   return now - Date.parse(since) >= MISSING_HOLD_DAYS * 86_400_000;
+}
+
+/** After this many paid tries without a description, a file is only tried again when someone asks for it. */
+export const MAX_PAID_TRIES = 3;
+
+export function isGivenUp(state: LocalIndexerState, contentHash: string): boolean {
+  return (state.paidTries?.[contentHash] ?? 0) >= MAX_PAID_TRIES;
+}
+
+export function countPaidTry(state: LocalIndexerState, contentHashes: Iterable<string>, by: 1 | -1): void {
+  state.paidTries ??= {};
+  for (const hash of new Set(contentHashes)) {
+    state.paidTries[hash] = Math.max(0, (state.paidTries[hash] ?? 0) + by);
+  }
 }
 
 export function fileIsBack(state: LocalIndexerState, filePath: string): void {

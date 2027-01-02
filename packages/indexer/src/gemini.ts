@@ -250,6 +250,19 @@ export async function uploadProxyToGemini(
   };
 }
 
+/** True when a call certainly cost nothing: the service refused it, or was never reached. */
+export function wasNotPaid(err: unknown): boolean {
+  const { status, cause } = err as { status?: number; cause?: { code?: string } };
+  if (status !== undefined) return status >= 400 && status < 500;
+  return ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(cause?.code ?? '');
+}
+
+/** True when a batch or its result is no longer there. They are kept for about two days. */
+export function isNoLongerThere(err: unknown): boolean {
+  const { status } = err as { status?: number };
+  return status === 404 || (status === 403 && /may not exist/i.test(String(err)));
+}
+
 export interface BatchRequestEntry {
   key: string;
   fileUri: string;
@@ -261,6 +274,8 @@ export async function submitGeminiBatch(
   entries: BatchRequestEntry[],
   waveTempDir: string,
   displayName: string,
+  /** Wraps the one call that costs money. */
+  pay: <T>(call: () => Promise<T>) => Promise<T>,
 ): Promise<{ batchName: string; jsonlFileName: string; state: string }> {
   const ai = getAi();
   const jsonlPath = path.join(waveTempDir, `${displayName}.jsonl`);
@@ -297,15 +312,8 @@ export async function submitGeminiBatch(
 
   let batch;
   try {
-    batch = await ai.batches.create({
-      model: GEMINI_ANALYSIS_MODEL,
-      src: {
-        fileName: jsonlUpload.name,
-      },
-      config: {
-        displayName,
-      },
-    });
+    const src = { fileName: jsonlUpload.name };
+    batch = await pay(() => ai.batches.create({ model: GEMINI_ANALYSIS_MODEL, src, config: { displayName } }));
   } catch (err) {
     await ai.files.delete({ name: jsonlUpload.name }).catch(() => {});
     throw err;
