@@ -28,6 +28,8 @@ class FakeCloud {
   stillRunning = 0;
   /** Names of the files a description was asked for, in order. */
   described: string[] = [];
+  /** Every request of any kind, in order. */
+  requests: string[] = [];
   /** Called for every description, to change something while a run is on its way. */
   onDescribe = () => {};
   keyframes = new Set<string>();
@@ -55,6 +57,7 @@ class FakeCloud {
 
   private answer(req: http.IncomingMessage, body: Buffer, res: http.ServerResponse): void {
     const url = new URL(req.url!, this.url);
+    this.requests.push(`${req.method} ${url.pathname}`);
     const json = (value: unknown, headers: Record<string, string> = {}) =>
       res.writeHead(200, { 'Content-Type': 'application/json', ...headers }).end(JSON.stringify(value));
 

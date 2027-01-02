@@ -315,7 +315,7 @@ const isDescribed = sql<boolean>`EXISTS (
     AND NOT (s.text_embedding IS NULL AND s.visual_embedding IS NULL AND s.keyframe_r2_key = '')
 )`;
 
-/** Makes the local notes say what the index says. Files that are not in it are looked at again. */
+/** Makes the local notes say what the index says, without saving them. Files that are not in it are looked at again. */
 async function syncHashCacheFromDb(state: LocalIndexerState): Promise<void> {
   const db = getDb();
   const rows = await db
@@ -339,7 +339,6 @@ async function syncHashCacheFromDb(state: LocalIndexerState): Promise<void> {
     if (!state.indexedHashes[known.contentHash]) delete state.knownPaths[knownPath];
   }
   state.lastSyncAt = new Date().toISOString();
-  await saveState(state);
   console.log(`[sync-db] Loaded ${Object.keys(state.indexedHashes).length} indexed hashes from Neon.`);
 }
 
@@ -1011,10 +1010,21 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
   const state = await loadState();
   if (args.syncDb) {
     await syncHashCacheFromDb(state);
+    if (!args.dryRun) await saveState(state);
+  }
+
+  // A preview only reads. Finishing a batch uploads pictures and costs money, and saving the notes could undo what
+  // a watcher has just written there.
+  const inOpenBatch = new Set<string>();
+  if (args.dryRun && state.activeBatches.length > 0) {
+    for (const item of state.activeBatches.flatMap((b) => b.waveItems)) inOpenBatch.add(item.contentHash);
+    console.log(
+      `[dry-run] Left alone: ${state.activeBatches.length} unfinished batch(es) with ${inOpenBatch.size} file(s). They are not in this estimate. The next scan or sync without --dry-run finishes them.`,
+    );
   }
 
   // First finish any pending active batches tracked locally
-  for (const active of [...state.activeBatches]) {
+  for (const active of args.dryRun ? [] : [...state.activeBatches]) {
     const res = await finalizeActiveBatch(active, state, 15_000, 45 * 60_000, args.useWhisper);
     console.log(
       `[resumed batch done] scenes=${res.sceneCount} in=${res.inputTokens} out=${res.outputTokens} actualUsd=$${res.actualUsd.toFixed(6)}`,
@@ -1169,6 +1179,7 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
       leaveOut(disc);
       continue;
     }
+    if (inOpenBatch.has(hash)) continue;
     const samePending = pendingByHash.get(hash);
     if (samePending) {
       samePending.copies.push(disc.filePath);
@@ -1297,7 +1308,7 @@ async function scanAndIndex(args: ParsedArgs, report: RunReport): Promise<void> 
   );
 
   if (args.reconcileOnly || pending.length === 0) {
-    await saveState(state);
+    if (!args.dryRun) await saveState(state);
     console.log(
       args.reconcileOnly
         ? '[sync] Reconcile-only complete. $0.00 spent.'
@@ -2270,6 +2281,9 @@ async function main() {
   activeProfileMarkdown = await loadProfileMarkdown(activeConfig, { cwd: REPO_ROOT });
   const args = parseArgs(process.argv.slice(2));
   activeRoots = args.roots;
+  if (args.dryRun && ['watch', 'recover-batch'].includes(args.command)) {
+    throw new Error(`${args.command} has no preview, so nothing was done.`);
+  }
   if (args.command === 'status') {
     if (!(await runStatus(args))) process.exitCode = 1;
   } else if (args.command === 'watch') {
